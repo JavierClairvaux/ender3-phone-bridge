@@ -2,6 +2,7 @@ package com.javcabr.printerbridge.ui
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
@@ -39,8 +40,12 @@ class MainActivity : Activity() {
         status = TextView(this).apply { typeface = Typeface.MONOSPACE; textSize = 12f; setPadding(0, 24, 0, 0); setTextIsSelectable(true) }
         backendBtn = btn("Backend") { cycleBackend() }
         val row1 = row(btn("Connect") { bg { svc()?.connectBackend(null) } }, btn("Disconnect") { bg { svc()?.disconnectPrinter() } }, backendBtn)
-        val row2 = row(btn("Pause") { bg { svc()?.controller?.pause() } }, btn("Resume") { bg { svc()?.controller?.resume() } },
-            btn("Cancel") { bg { svc()?.controller?.cancel() } })
+        val row2 = row(btn("Pause") {
+                confirmAction("Pause the print?", "The head parks and the nozzle stays hot; a long pause can ruin the part.") { bg { svc()?.controller?.pause() } }
+            }, btn("Resume") { bg { svc()?.controller?.resume() } },
+            btn("Cancel") {
+                confirmAction("Cancel the print?", "The job is stopped for good and the heaters are turned off.") { bg { svc()?.controller?.cancel() } }
+            })
         val row3 = row(btn("Settings") { startActivity(Intent(this, SettingsActivity::class.java)) },
             btn("Stop service") { stopService(Intent(this, PrinterService::class.java)) })
         setContentView(ScrollView(this).apply {
@@ -114,6 +119,12 @@ class MainActivity : Activity() {
         sb.append("  real-printer safety lock: ${if (s.settings.realSafetyLock) "ON (read-only G-code only)" else "OFF"}\n")
         lastError?.let { sb.append("\nLAST UI ERROR: $it\n") }
         status.text = sb.toString()
+    }
+
+    /** Asks first, so a stray tap cannot pause or cancel a print; [onYes] runs only on "Yes". */
+    private fun confirmAction(title: String, message: String, onYes: () -> Unit) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(message)
+            .setPositiveButton("Yes") { _, _ -> onYes() }.setNegativeButton("No", null).show()
     }
 
     private fun btn(label: String, onClick: () -> Unit) = Button(this).apply {

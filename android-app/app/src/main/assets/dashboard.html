@@ -251,6 +251,7 @@ const n1 = v => v == null ? "-" : Number(v).toFixed(1);
 document.querySelectorAll("button[data-act]").forEach(b => b.addEventListener("click", async () => {
   if (b.disabled) return;
   const act = b.dataset.act;
+  if (act === "pause" && !confirm("Pause the print? The head parks and the nozzle stays hot; a long pause can ruin the part.")) return;
   if (act === "cancel" && !confirm("Cancel the print? Heaters will be turned off.")) return;
   if (act === "home" && !confirm("Home all axes (G28)?")) return;
   say(act + "...");
