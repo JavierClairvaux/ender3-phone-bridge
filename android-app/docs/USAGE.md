@@ -22,6 +22,7 @@ Start the foreground service from adb with `am start-foreground-service -n <pkg>
 | `fake` | A built-in simulated Marlin: temperature ramps, position, resends, thermal-runaway and disconnect errors. Safe for testing everything |
 | `sim-usb` | The full real Chaquopy and driver path over a simulated CH340 (a Marlin 1.1.6 board) |
 | `sim-cdc` | The native CDC path over a simulated SKR Mini E3 V3.0 (Marlin 2, a port that stays silent until DTR is raised) |
+| `sim-klipper` | klippy (Klipper's host software) against its own fake MCU: the whole Klipper path with no board. Needs a build with `-PklipperDir` and `-PklipperSimDict` (docs/KLIPPER.md) |
 
 Switch with the Backend button in the app or `POST /api/connection {"backend": "fake"}`.
 

@@ -32,8 +32,11 @@ import com.javcabr.printerbridge.server.ApiServer
 import com.javcabr.printerbridge.server.BridgeHost
 import com.javcabr.printerbridge.ui.MainActivity
 import com.javcabr.printerbridge.printer.CdcPrinterConnection
+import com.javcabr.printerbridge.printer.KlipperConnection
+import com.javcabr.printerbridge.printer.KlipperPaths
 import com.javcabr.printerbridge.usb.AndroidUsbIo
 import com.javcabr.printerbridge.usb.SimCdcUsbIo
+import com.javcabr.printerbridge.usb.SimKlipperUsbIo
 import com.javcabr.printerbridge.usb.SimCh340UsbIo
 import com.javcabr.printerbridge.usb.Transport
 import com.javcabr.printerbridge.usb.UsbCatalog
@@ -61,7 +64,7 @@ import java.net.NetworkInterface
  *
  * adb control (all extras optional):
  *   am start-foreground-service -n <pkg>/com.javcabr.printerbridge.service.PrinterService \
- *     --es backend fake|real|sim-usb|sim-cdc --ez idle_temp_poll false --el real_settle_ms 4000 \
+ *     --es backend fake|real|sim-usb|sim-cdc|sim-klipper --ez idle_temp_poll false --el real_settle_ms 4000 \
  *     --ez auto_connect false --ez connect true | --ez disconnect true | --ez stop true
  */
 class PrinterService : Service(), ControllerEvents, BridgeHost {
@@ -156,6 +159,8 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
             i.getStringExtra("backend")?.let { settings.backend = it }
             // fake backend only: answer as the SKR Mini E3 V3.0 + BLTouch (--es fake_profile skr) or as the Ender 3 (anything else)
             if (i.hasExtra("fake_profile")) FakeMarlin.shared.skr = i.getStringExtra("fake_profile") == "skr"
+            // sim-klipper-usb only: where tools/klipper_sim_mcu_bridge.py listens (the emulator reaches the laptop at 10.0.2.2)
+            i.getStringExtra("sim_mcu_addr")?.let { settings.simMcuAddress = it }
             if (i.hasExtra("idle_temp_poll")) settings.idleTempPoll = i.getBooleanExtra("idle_temp_poll", true)
             if (i.hasExtra("real_settle_ms")) settings.realSettleMs = i.getLongExtra("real_settle_ms", 750)
             // diagnostics (adb only): log every bulk-IN packet length and every received line other than "ok"
@@ -210,13 +215,23 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
             // Simulated SKR (native USB CDC, Marlin 2) with a port that stays silent until DTR is raised.
             "sim-cdc" -> CdcPrinterConnection("sim-cdc", UsbCatalog.KNOWN.first { it.transport == Transport.CDC_ACM },
                 { SimCdcUsbIo(FakeMarlin.shared, requireDtr = true) }, { false }, settings.realSettleMs)
+            // klippy against its own fake MCU: the whole Klipper path (Python glue, Kotlin backend, controller) with no board.
+            "sim-klipper" -> KlipperConnection("sim-klipper", this, null, { false })
+            // the same relay to a real board, with Klipper's own firmware (host build) as the board
+            "sim-klipper-usb" -> KlipperConnection("sim-klipper-usb", this, { SimKlipperUsbIo(settings.simMcuAddress) }, { false }, simBoard = true)
             // The printer over USB. The board is detected from its USB ids: a CH340 uses the Python driver
             // (Marlin 1.1.6 Ender 3 board), a CDC-ACM board (SKR Mini E3 V3.0) uses CdcPrinterConnection.
             "real" -> {
                 val found = UsbCatalog.find(usb)
+                // A board that names itself "Klipper" in its USB descriptor gets the Klipper backend (klippy runs
+                // in the app, docs/KLIPPER.md). Nothing is sent to it before klippy's own identify handshake.
+                // Boards on Marlin never take this branch, so the CH340 Ender 3 board and the Marlin SKR are unchanged.
+                if (found != null && found.hint == UsbCatalog.FirmwareHint.KLIPPER && KlipperPaths(this).builtIn)
+                    return KlipperConnection("real", this, { openAndroidUsb(found.device, found.profile) }, { settings.realSafetyLock })
                 // The descriptor strings can say what a board runs before anything is sent to it (Klipper
                 // boards name themselves "Klipper"); a board in a bootloader isn't a printer yet either.
                 val refusal = found?.let { UsbCatalog.refusal(it.hint) }
+                    ?.let { if (it.contains("Klipper") && !KlipperPaths(this).builtIn) "$it. ${KlipperPaths.NOT_BUILT_IN}" else it }
                     ?: UsbCatalog.findRefused(usb)?.let { (d, why) -> "${AndroidUsbIo.describe(d)}: $why" }
                 if (refusal != null)
                     CdcPrinterConnection("real", found?.profile ?: UsbCatalog.GENERIC_CDC, { throw IOException(refusal) },

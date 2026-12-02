@@ -207,7 +207,7 @@ class PrinterController(
                 prevCaps = caps
             }
             reply.firstOrNull { it.contains("FIRMWARE_NAME:") }?.let { l ->
-                firmware = l.substringAfter("FIRMWARE_NAME:").substringBefore(" SOURCE_CODE_URL").trim()
+                firmware = l.substringAfter("FIRMWARE_NAME:").substringBefore(" SOURCE_CODE_URL").substringBefore(" FIRMWARE_VERSION:").trim()
                 machineType = Regex("MACHINE_TYPE:(.*?) EXTRUDER_COUNT").find(l)?.groupValues?.get(1)
             }
             board = BoardInfo.parse(reply)
@@ -893,13 +893,20 @@ class PrinterController(
         }
     }
 
-    private val tRe = Regex("(?:^|\\s)T:\\s*(-?[\\d.]+)(?:\\s*/\\s*(-?[\\d.]+))?")
+    // Marlin prints `T:`; Klipper prints `T0:` for its first extruder (with `B:` first), so accept both.
+    private val tRe = Regex("(?:^|\\s)T0?:\\s*(-?[\\d.]+)(?:\\s*/\\s*(-?[\\d.]+))?")
     private val bRe = Regex("(?:^|\\s)B:\\s*(-?[\\d.]+)(?:\\s*/\\s*(-?[\\d.]+))?")
     private val posRe = Regex("^X:(-?[\\d.]+) Y:(-?[\\d.]+) Z:(-?[\\d.]+) E:(-?[\\d.]+)")
     private val fatalWords = listOf("halted", "kill()", "Thermal Runaway", "MINTEMP", "MAXTEMP", "Heating failed", "system stopped")
 
     private fun handleLine(l: String) {
         lastLineRx = l
+        // Klipper announces a fault as an info line, not a "!!" one: the MCU shut down or the link to it was lost.
+        // It stays dead until FIRMWARE_RESTART, so treat it exactly like Marlin's "Printer halted".
+        if (l.startsWith("// Klipper state: Shutdown") || l.startsWith("// Klipper state: Disconnect")) {
+            say("printer: $l")
+            throw PrinterHaltedException(l.removePrefix("// "))
+        }
         if (l.startsWith("Error:") || l.startsWith("!!")) {
             say("printer: $l")
             if (fatalWords.any { l.contains(it, ignoreCase = true) }) throw PrinterHaltedException(l.removePrefix("Error:"))

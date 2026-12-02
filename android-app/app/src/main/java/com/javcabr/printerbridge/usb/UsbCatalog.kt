@@ -40,6 +40,9 @@ object UsbCatalog {
         UsbProfile("ch340", "WCH CH340 (stock Ender 3 board)", Transport.CH340, 0x1a86, 0x7523, verified = true),
         UsbProfile("stm32-cdc", "STMicroelectronics Virtual COM Port (SKR Mini E3 V3.0)", Transport.CDC_ACM,
             0x0483, 0x5740, assertDtr = true),
+        // Klipper's USB CDC firmware, default ids from Klipper's Kconfig (USB_VENDOR_ID 0x1d50, USB_DEVICE_ID 0x614e).
+        // Not seen on this printer yet; whatever the ids, the descriptor strings ("Klipper") route it to KlipperConnection.
+        UsbProfile("klipper-cdc", "Klipper firmware (USB CDC)", Transport.CDC_ACM, 0x1d50, 0x614e, assertDtr = true),
     )
     val GENERIC_CDC = UsbProfile("cdc-generic", "Generic CDC-ACM serial device", Transport.CDC_ACM, null, null)
 

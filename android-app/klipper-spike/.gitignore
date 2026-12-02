@@ -1,0 +1,7 @@
+.gradle/
+build/
+app/build/
+local.properties
+# staged by scripts/stage.sh (klippy source, dictionary, test files, NDK-built helper)
+app/src/main/assets/
+app/src/main/jniLibs/

@@ -7,3 +7,5 @@ tools/telegram_config.local.json
 *.local.json
 # Logs and screenshots written by the helper scripts (they can contain API tokens)
 evidence/
+.kotlin/
+__pycache__/

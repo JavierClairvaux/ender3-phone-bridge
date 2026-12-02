@@ -10,6 +10,7 @@ Features:
 - Telegram notifications for print done and print error.
 - Optional HTTPS: a self-signed certificate out of the box, or a Let's Encrypt certificate the app obtains and renews itself (DNS-01 through the GoDaddy API). Plain HTTP stays the default.
 - Board detection: the stock Ender 3 board (CH340) and the SKR Mini E3 V3.0 (native USB CDC) are recognised from their USB ids, and the firmware identifies itself through `M115` (family, version, capabilities).
+- A Klipper backend (klippy runs inside the app, detected from the board, see `docs/KLIPPER.md`).
 - A built-in simulated Marlin (`fake`, `sim-usb` and `sim-cdc` backends) for testing without a printer.
 
 ## Status

@@ -83,7 +83,7 @@ class BoardInfo(
         /** Parse the lines of an M115 reply (the `ok` line may or may not be included). Null if there is no FIRMWARE_NAME. */
         fun parse(reply: List<String>): BoardInfo? {
             val id = reply.firstOrNull { it.contains("FIRMWARE_NAME:") } ?: return null
-            val name = id.substringAfter("FIRMWARE_NAME:").substringBefore(" SOURCE_CODE_URL").trim()
+            val name = id.substringAfter("FIRMWARE_NAME:").substringBefore(" SOURCE_CODE_URL").substringBefore(" FIRMWARE_VERSION:").trim()
             val machine = Regex("MACHINE_TYPE:(.*?) EXTRUDER_COUNT").find(id)?.groupValues?.get(1)
             val uuid = Regex("UUID:(\\S+)").find(id)?.groupValues?.get(1)
             val caps = LinkedHashMap<String, Boolean>()

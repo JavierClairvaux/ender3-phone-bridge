@@ -129,7 +129,7 @@ curl -X POST -H "$H" -H 'Content-Type: application/json' \
   -d '{"action": "connect", "backend": "fake"}' $B/api/connection
 ```
 
-- `action`: `connect` (default) or `disconnect`. `backend` is optional: `real`, `fake`, `sim-usb` or `sim-cdc`; it switches backends (and saves the choice).
+- `action`: `connect` (default) or `disconnect`. `backend` is optional: `real`, `fake`, `sim-usb`, `sim-cdc` or `sim-klipper`; it switches backends (and saves the choice).
 - `POST /api/reset_board` with `{"confirm": true}` deliberately pulses DTR to reboot the printer board. It's the only code path that ever toggles DTR, and it has not been tested on real hardware.
 
 ## Config
@@ -138,7 +138,7 @@ curl -X POST -H "$H" -H 'Content-Type: application/json' \
 
 | Key | Default | Notes |
 |---|---|---|
-| `backend` | `real` | `real`, `fake`, `sim-usb` or `sim-cdc` |
+| `backend` | `real` | `real`, `fake`, `sim-usb`, `sim-cdc` or `sim-klipper` |
 | `real_safety_lock` | `true` | Allow only read-only commands on the real printer |
 | `idle_shutdown_s` | `300` | `M85` timeout armed at job start (0 disables) |
 | `idle_temp_poll` | `false` | Poll `M105` while idle so temperatures refresh |

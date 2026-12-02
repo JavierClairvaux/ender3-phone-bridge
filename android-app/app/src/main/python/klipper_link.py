@@ -1,0 +1,361 @@
+"""Runs Klipper's host software (klippy) inside the app and talks Marlin-style G-code to it.
+
+This is the Klipper backend's Python half; `KlipperConnection.kt` is the Kotlin half. klippy runs unmodified:
+
+* G-code goes in and out over a socketpair whose klippy end is handed over as klippy's `gcode_fd`
+  (klippy normally gets a pty from `-I`). klippy answers in the Marlin dialect OctoPrint relies on:
+  `ok`, `ok T:.. /.. B:.. /..`, `// ...` for messages, `!! ...` for errors. A Klipper `M115` reply says
+  `FIRMWARE_NAME:Klipper`, which `BoardInfo` already recognises.
+* The board link is a pty pair. klippy gets the slave side as its serial device; a relay moves the raw
+  bytes between the master side and a Kotlin `UsbIo` (the same userspace-USB layer the Marlin CDC backend
+  uses; the phone kernel has no CDC-ACM driver). klippy's C helper is built with the NDK and found by name.
+* `sim=<dict>` runs klippy against its built-in fake MCU instead (klippy's `-o`/`-d` debug output), so the
+  whole app path can be tested without a board.
+
+Patches, all applied from here (klippy's files are not edited):
+1. `signal.signal` is a no-op off the main thread (klippy's util.py registers SIGINT at import; Android's
+   main thread is the UI thread).
+2. `chelper.check_build_c_library` returns the packaged `libklipper_chelper.so` instead of running gcc.
+3. `util.create_pty` returns the socketpair fd, and `SerialReader.connect_uart` starts its session on our
+   pty instead of opening a serial port.
+4. `util.get_git_version` reports the bundled Klipper revision (there is no git on the phone).
+5. `os.getloadavg` is provided if missing (klippy's statistics timer needs it).
+6. `klippy.Printer` is subclassed only to keep a handle on the running printer so it can be stopped.
+
+Limits worth knowing: klippy acks a command when it is queued, like Marlin; a long `G28` delays the answer to
+a queued `M105` until it finishes (Klipper has no `busy:` lines). `FIRMWARE_RESTART` resets the MCU, the USB
+device re-enumerates, and the link has to be reopened by the app.
+"""
+import logging
+import os
+import signal
+import socket
+import sys
+import threading
+import time
+import traceback
+
+# --- patch 1: klippy's util.py calls signal.signal(SIGINT, SIG_DFL) at import; Python allows that only on the
+# main thread, which in Android is the UI thread. Off it, make the call a no-op.
+_real_signal = signal.signal
+
+
+def _signal_off_main_thread_is_noop(sig, handler):
+    if threading.current_thread() is threading.main_thread():
+        return _real_signal(sig, handler)
+    return signal.SIG_DFL
+
+
+signal.signal = _signal_off_main_thread_is_noop
+
+# --- patch: os.getloadavg does not exist in Chaquopy's CPython; klippy's statistics timer calls it every few
+# seconds and its failure shuts the printer down. /proc/loadavg may be unreadable for an app, so fall back to zeros.
+if not hasattr(os, "getloadavg"):
+    def _getloadavg():
+        try:
+            with open("/proc/loadavg") as f:
+                a = f.read().split()
+            return float(a[0]), float(a[1]), float(a[2])
+        except (OSError, ValueError, IndexError):
+            return 0.0, 0.0, 0.0
+    os.getloadavg = _getloadavg
+
+HELPER_LIB = "libklipper_chelper.so"
+TAG = "klipper_link"
+
+
+def _openpty():
+    """(master_fd, slave_fd). os.openpty() fails in Chaquopy's CPython ("out of pty devices": the pty module's
+    BSD fallback), so open /dev/ptmx and unlock it with the Linux ioctls, which bionic supports."""
+    try:
+        return os.openpty()
+    except (AttributeError, OSError):
+        pass
+    import fcntl
+    import struct
+    master = os.open("/dev/ptmx", os.O_RDWR | os.O_NOCTTY)
+    try:
+        fcntl.ioctl(master, 0x40045431, struct.pack("i", 0))                     # TIOCSPTLCK: unlock
+        n = struct.unpack("i", fcntl.ioctl(master, 0x80045430, b"\0\0\0\0"))[0]  # TIOCGPTN: slave number
+        slave = os.open("/dev/pts/%d" % n, os.O_RDWR | os.O_NOCTTY)
+    except BaseException:
+        os.close(master)
+        raise
+    return master, slave
+
+
+class KlipperHost:
+    """One klippy instance plus the plumbing around it. Create, `start()`, then use the line API."""
+
+    def __init__(self, klippy_dir, config_path, log_path, io=None, cdc=None, sim_dict=None, sim_out=None, version=None):
+        self.klippy_dir = klippy_dir
+        self.version = version            # Klipper revision bundled in the APK; the phone has no git to ask
+        self.config_path = config_path
+        self.log_path = log_path
+        self.io = io                      # Kotlin UsbIo (bulkRead/bulkWrite/close); None in sim mode
+        self.cdc = cdc                    # Kotlin CdcControl (setLineCoding/setControlLines) or None
+        self.sim_dict = sim_dict
+        self.sim_out = sim_out or os.devnull
+        self.state = "new"                # new -> starting -> running -> stopped | failed
+        self.error = None
+        self.exit_code = None
+        self._printer = None
+        self._thread = None
+        self._stop = threading.Event()
+        self._gcode_app, self._gcode_klippy = socket.socketpair()
+        self._rx = bytearray()
+        self._rx_lock = threading.Lock()
+        self._mcu_master = self._mcu_slave = None
+        self.mcu_rx_bytes = 0
+        self.mcu_tx_bytes = 0
+        self.mcu_link_error = None
+        self.log_tail = []
+
+    # ---------------------------------------------------------------- lifecycle
+    def start(self):
+        if self.state != "new":
+            raise RuntimeError("already started")
+        self.state = "starting"
+        if self.sim_dict is None:
+            self._open_mcu_link()
+        self._thread = threading.Thread(target=self._run, name="klippy", daemon=True)
+        self._thread.start()
+
+    def stop(self, timeout_s=10.0):
+        """Ask klippy to exit (it finishes the current reactor turn), then close the link."""
+        self._stop.set()
+        p = self._printer
+        if p is not None:
+            try:
+                p.get_reactor().register_async_callback(lambda e: p.request_exit("exit"))
+            except Exception:  # noqa
+                logging.exception("%s: stop request failed", TAG)
+        if self._thread is not None:
+            self._thread.join(timeout_s)
+        for s in (self._gcode_app, self._gcode_klippy):
+            try:
+                s.close()
+            except OSError:
+                pass
+        for fd in (self._mcu_master, self._mcu_slave):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self._mcu_master = self._mcu_slave = None
+        if self.io is not None:
+            try:
+                self.io.close()
+            except Exception:  # noqa
+                pass
+        if self.state not in ("failed",):
+            self.state = "stopped"
+
+    def alive(self):
+        return self._thread is not None and self._thread.is_alive()
+
+    # ---------------------------------------------------------------- G-code side
+    def write_line(self, line):
+        self._gcode_app.sendall((line + "\n").encode("latin-1"))
+
+    def read_line(self, timeout_s):
+        """Next complete reply line from klippy, or None after `timeout_s`. Raises if klippy is gone."""
+        end = time.monotonic() + timeout_s
+        while True:
+            nl = self._rx.find(b"\n")
+            if nl >= 0:
+                line = bytes(self._rx[:nl]).decode("latin-1").rstrip("\r")
+                del self._rx[:nl + 1]
+                return line
+            left = end - time.monotonic()
+            if left <= 0:
+                return None
+            if not self.alive() and self.state != "starting":
+                raise IOError("klippy is not running (%s)" % (self.error or self.state))
+            self._gcode_app.settimeout(min(left, 0.5))
+            try:
+                data = self._gcode_app.recv(4096)
+            except socket.timeout:
+                continue
+            except OSError as e:
+                raise IOError("klippy G-code link closed: %s" % e)
+            if not data:
+                raise IOError("klippy closed the G-code link (%s)" % (self.error or self.state))
+            self._rx += data
+
+    def _drain(self, quiet_s):
+        """Discard output until klippy has been silent for `quiet_s`."""
+        while self.read_line(quiet_s) is not None:
+            pass
+
+    def wait_ready(self, timeout_s=45.0):
+        """Block until klippy reports `Ready`; raise IOError with klippy's own message if it lands in an error state
+        (config error, MCU lost, shutdown) or does not get there in time. klippy answers M115 before it has reached
+        the MCU, so a reply to M115 alone does not mean the printer is usable."""
+        end = time.monotonic() + timeout_s
+        text = ""
+        while time.monotonic() < end:
+            if not self.alive():
+                raise IOError("klippy stopped while starting (%s)" % (self.error or self.state))
+            self.write_line("STATUS")
+            lines = []
+            while True:
+                line = self.read_line(10.0)
+                if line is None:
+                    break
+                lines.append(line)
+                if line.startswith("ok"):      # klippy acks every command, errors ("!!") included
+                    break
+            text = " | ".join(l.lstrip("/ ").strip() for l in lines if l.strip("/ ").strip() and l != "ok")
+            if any(l.startswith("// Klipper state: Ready") for l in lines):
+                self._drain(0.5)               # klippy's own unsolicited state lines must not answer the next command
+                return True
+            if ("Printer is halted" in text or "underlying issue" in text or "Klipper state: Shutdown" in text
+                    or "Klipper state: Disconnect" in text):
+                raise IOError("klippy is in an error state: %s" % text[:600])
+            time.sleep(0.5)
+        raise IOError("klippy did not become ready within %d s: %s" % (timeout_s, text[:400]))
+
+    # ---------------------------------------------------------------- board link
+    def _open_mcu_link(self):
+        import tty
+        master, slave = _openpty()
+        tty.setraw(slave)
+        self._mcu_master, self._mcu_slave = master, slave
+        if self.cdc is not None:
+            try:
+                self.cdc.setLineCoding(250000)          # ignored by native USB, harmless
+                self.cdc.setControlLines(True, True)    # what pyserial does on open: DTR + RTS up
+            except Exception as e:  # noqa
+                logging.warning("%s: CDC setup: %s", TAG, e)
+        threading.Thread(target=self._relay_rx, name="mcu-rx", daemon=True).start()
+        threading.Thread(target=self._relay_tx, name="mcu-tx", daemon=True).start()
+
+    def _relay_rx(self):
+        """board -> klippy"""
+        master = self._mcu_master
+        try:
+            while not self._stop.is_set():
+                data = self.io.bulkRead(4096, 50)
+                if data:
+                    b = bytes(data)
+                    self.mcu_rx_bytes += len(b)
+                    os.write(master, b)
+        except Exception as e:  # noqa  (device gone, pty closed)
+            if not self._stop.is_set():
+                self.mcu_link_error = "USB read: %s" % e
+                logging.error("%s: %s", TAG, self.mcu_link_error)
+                self._close_master()
+
+    def _relay_tx(self):
+        """klippy -> board"""
+        import select
+        master = self._mcu_master
+        try:
+            while not self._stop.is_set():
+                r, _, _ = select.select([master], [], [], 0.2)
+                if not r:
+                    continue
+                data = os.read(master, 4096)
+                if not data:
+                    break
+                n = self.io.bulkWrite(bytearray(data), 2000)
+                if n < len(data):
+                    raise IOError("USB write failed (%s of %d bytes)" % (n, len(data)))
+                self.mcu_tx_bytes += len(data)
+        except Exception as e:  # noqa
+            if not self._stop.is_set():
+                self.mcu_link_error = "USB write: %s" % e
+                logging.error("%s: %s", TAG, self.mcu_link_error)
+                self._close_master()
+
+    def _close_master(self):
+        fd, self._mcu_master = self._mcu_master, None
+        if fd is not None:
+            try:
+                os.close(fd)     # klippy's reads on the slave then fail: "Lost communication with MCU"
+            except OSError:
+                pass
+
+    # ---------------------------------------------------------------- klippy thread
+    def _run(self):
+        try:
+            sys.path.insert(0, self.klippy_dir)
+            os.environ["LD_LIBRARY_PATH"] = os.environ.get("LD_LIBRARY_PATH", "")
+            import chelper
+            import klippy
+            import serialhdl
+            import util
+
+            chelper.check_build_c_library = lambda: HELPER_LIB                       # patch 2
+            if self.version:                                                         # no git on the phone
+                util.get_git_version = lambda from_file=True: {
+                    "version": self.version, "file_status": [], "branch": "", "remote": "", "url": ""}
+            gcode_fd = self._gcode_klippy.fileno()
+            util.create_pty = lambda name: gcode_fd                                  # patch 3
+            host = self
+
+            if self.sim_dict is None:
+                def connect_uart(reader, serialport, baud, rts=True):
+                    deadline = reader.reactor.monotonic() + 90.0
+                    while reader.reactor.monotonic() < deadline:
+                        if host._mcu_slave is None:
+                            reader._error("Unable to connect: the USB link is closed")
+                        dev = os.fdopen(os.dup(host._mcu_slave), "rb+", 0)
+                        if reader._start_session(dev):
+                            return
+                        reader.reactor.pause(reader.reactor.monotonic() + 1.0)
+                    reader._error("Unable to connect")
+                serialhdl.SerialReader.connect_uart = connect_uart
+
+            class _Printer(klippy.Printer):                                          # patch 4
+                def __init__(p, *a, **kw):
+                    super().__init__(*a, **kw)
+                    host._printer = p
+
+            klippy.Printer = _Printer
+            argv = ["klippy.py", self.config_path, "-I", "unused", "-l", self.log_path]
+            if self.sim_dict is not None:
+                argv += ["-o", self.sim_out, "-d", self.sim_dict]
+            old_argv, sys.argv = sys.argv, argv
+            self.state = "running"
+            try:
+                klippy.main()
+            except SystemExit as e:
+                self.exit_code = e.code
+            finally:
+                sys.argv = old_argv
+            if self.exit_code not in (None, 0) and not self._stop.is_set():
+                self.error = "klippy exited with code %s" % (self.exit_code,)
+                self.state = "failed"
+            elif self.state == "running":
+                self.state = "stopped"
+        except BaseException as e:  # noqa
+            self.error = "%s: %s" % (type(e).__name__, e)
+            self.log_tail = traceback.format_exc().splitlines()[-12:]
+            self.state = "failed"
+            logging.error("%s: %s\n%s", TAG, self.error, traceback.format_exc())
+        finally:
+            try:
+                self._gcode_klippy.shutdown(socket.SHUT_RDWR)   # wakes read_line with EOF
+            except OSError:
+                pass
+
+    # ---------------------------------------------------------------- reporting
+    def info(self):
+        return {"state": self.state, "error": self.error, "exit_code": self.exit_code,
+                "mode": "sim" if self.sim_dict else "usb",
+                "mcu_rx_bytes": self.mcu_rx_bytes, "mcu_tx_bytes": self.mcu_tx_bytes,
+                "mcu_link_error": self.mcu_link_error, "log": self.log_path}
+
+
+    def info_json(self):
+        import json
+        return json.dumps(self.info())
+
+
+def create(klippy_dir, config_path, log_path, io=None, cdc=None, sim_dict=None, sim_out=None, version=None):
+    h = KlipperHost(klippy_dir, config_path, log_path, io, cdc, sim_dict, sim_out, version)
+    h.start()
+    return h

@@ -26,6 +26,8 @@ class AppSettings(context: Context) {
     var backend: String
         get() = prefs.getString(K_BACKEND, BuildConfig.DEFAULT_BACKEND) ?: "fake"
         set(v) { require(v in BACKENDS) { "backend must be one of $BACKENDS" }; prefs.edit().putString(K_BACKEND, v).apply() }
+    /** sim-klipper-usb: host:port of the simulated Klipper MCU bridge (not persisted: set per run over adb). */
+    @Volatile var simMcuAddress: String = "10.0.2.2:28555"
     var apiToken: String
         get() = prefs.getString(K_API_TOKEN, "") ?: ""
         set(v) = prefs.edit().putString(K_API_TOKEN, v).apply()
@@ -257,7 +259,7 @@ class AppSettings(context: Context) {
         const val K_BACKEND = "backend"
         const val K_API_TOKEN = "api_token"
         const val DEFAULT_TELEGRAM_BASE = "https://api.telegram.org"
-        val BACKENDS = listOf("fake", "real", "sim-usb", "sim-cdc")
+        val BACKENDS = listOf("fake", "real", "sim-usb", "sim-cdc", "sim-klipper", "sim-klipper-usb")
 
         fun mask(s: String) = if (s.isEmpty()) "" else if (s.length <= 8) "****" else s.take(4) + "..." + s.takeLast(4)
 
