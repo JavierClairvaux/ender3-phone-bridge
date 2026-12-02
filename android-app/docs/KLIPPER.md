@@ -85,3 +85,13 @@ relies on GNU ld section handling), so the simulated MCU runs on the laptop.
 3. USB reconnect after `FIRMWARE_RESTART` without a manual reconnect; an Android `hint` check on the real descriptor.
 4. Klipper-aware MCP tools (offsets, probing, mesh) once batches 1 to 4 are written against backend-neutral operations.
 5. Licence: this repo is GPLv2, Klipper is GPLv3. Bundling klippy in a distributed APK needs a decision.
+
+## TODO: editing and reloading `printer.cfg` without adb and an app restart
+
+(Noted 2026-12-02.) Today a config change means `adb push` into the app's private files dir (`run-as`, debug build only), then a
+full service restart, then the USB permission dialog on the phone again. That is too much friction for tuning. Fix:
+* `GET/PUT /api/klipper/config` (token, safety lock must be off for PUT) to read and replace `printer.cfg`, keeping a dated
+  `.bak` on each write and validating that the file parses before replacing it;
+* a reload that restarts only klippy inside the running service (klippy's own `RESTART` does this; `KlipperHost` needs to
+  rebuild its reactor/pty and re-run `wait_ready`), so the app process keeps its USB permission;
+* then `SAVE_CONFIG` (PID, probe offset, mesh) can write back and reload on its own.
