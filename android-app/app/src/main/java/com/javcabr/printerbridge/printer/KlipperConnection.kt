@@ -83,8 +83,9 @@ class KlipperConnection(
     override fun writeLine(line: String) {
         if (readOnlyLock()) {
             val code = RealPrinterConnection.commandWord(line)
-            if (!RealPrinterConnection.isReadOnly(line)) throw SafetyLockException(
-                "real-printer safety lock is ON: '$code' refused (only ${RealPrinterConnection.READ_ONLY.joinToString()} and M211 without arguments allowed; disable the lock in Settings for the hardware pass)")
+            if (!isReadOnly(line)) throw SafetyLockException(
+                "real-printer safety lock is ON: '$code' refused (only ${(RealPrinterConnection.READ_ONLY + KLIPPER_READ_ONLY).joinToString()} " +
+                "and M211 without arguments allowed; disable the lock in Settings for the hardware pass)")
         }
         val h = host ?: throw IOException("not open")
         try { h.callAttr("write_line", line); linesWritten++ } catch (e: PyException) { throw IOException("write failed: ${e.message}", e) }
@@ -117,6 +118,18 @@ class KlipperConnection(
     private fun JSONObject.toMap(): Map<String, Any?> = keys().asSequence().associateWith { k -> opt(k).takeIf { it != JSONObject.NULL } }
 
     companion object {
+        /** Klipper's own read-only reports (no effect on the printer), allowed with the safety lock on, without arguments. */
+        val KLIPPER_READ_ONLY = setOf("STATUS", "GET_POSITION")
+
+        /** Marlin's read-only set (shared with the other backends) plus [KLIPPER_READ_ONLY]. Everything else is refused. */
+        fun isReadOnly(line: String): Boolean {
+            if (RealPrinterConnection.isReadOnly(line)) return true
+            if (RealPrinterConnection.commandWord(line) !in KLIPPER_READ_ONLY) return false
+            var rest = line.substringBefore('*').substringBefore(';').trim()
+            if (rest.startsWith("N")) rest = rest.substringAfter(' ', "").trim()
+            return rest.split(Regex("\\s+")).size == 1      // an argument could change something: refuse
+        }
+
         const val TAG = "PrinterBridge.klipper"
         const val READY_TIMEOUT_S = 45.0
     }

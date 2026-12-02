@@ -119,7 +119,7 @@ All three return within about 1.5 s with the true state; poll `/api/status` for 
 
 - While a job is active (state `queued`, `printing`, `pausing`, `paused` or `resuming`), `/api/home`, `/api/reset_board` and any motion or heater command through `/api/gcode` return 409 with an `error` starting `refused: a print job is <state>; ...`. Only `M105`, `M114`, `M115`, `M119` and `M503` are allowed then. The refusal is immediate even while the printer is busy with a heat wait or a park move, and nothing is sent to the printer. Paused counts as active: the head is parked and returns to the saved position on resume.
 - The dashboard disables its Home and Start buttons in those states (and while disconnected); the server check above is the real guard.
-- With the **real-printer safety lock on** (the default), `/api/home` is also refused (403), and `/api/gcode` allows only `M115`, `M105`, `M503`, `M114` and `M119`; anything else returns 403 `SafetyLockException`.
+- With the **real-printer safety lock on** (the default), `/api/home` is also refused (403), and `/api/gcode` allows only `M115`, `M105`, `M503`, `M114` and `M119` (plus `STATUS` and `GET_POSITION` on a Klipper board); anything else returns 403 `SafetyLockException`.
 - Replies can include `echo:busy: processing` lines during long commands such as `G28`.
 
 ## Connection

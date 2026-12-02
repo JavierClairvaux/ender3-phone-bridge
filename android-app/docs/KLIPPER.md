@@ -71,8 +71,9 @@ relies on GNU ld section handling), so the simulated MCU runs on the laptop.
 * Temperatures: Klipper prints `T0:` (and `B:` first); the parser accepts `T:` and `T0:`.
 * No `busy:` lines: a long `G28` delays the answer to a queued `M105`. No `M85` (Klipper answers "Unknown command",
   which the controller learns); the Pico/relay cutoff is still the last line of defence.
-* The safety lock is the same as for Marlin: only `M115 M105 M503 M114 M119` (and `M211` without arguments) pass while it
-  is on. Klipper-only commands (`FIRMWARE_RESTART`, `SAVE_CONFIG`, `SET_*`) are refused, so the lock holds.
+* The safety lock allows Marlin's read-only set (`M115 M105 M503 M114 M119`, `M211` without arguments) plus Klipper's `STATUS` and
+  `GET_POSITION`, both only without arguments. Everything else is refused, including Klipper commands that look read-only
+  (`QUERY_ENDSTOPS`, `HELP`) and all of `FIRMWARE_RESTART`, `SAVE_CONFIG`, `SET_*`, so the lock holds.
 * Not supported in Chaquopy: features that fork with `multiprocessing` (delta calibration, input shaper, accelerometers).
   Bed mesh, probing and PID calibration do not.
 * Marlin-specific MCP tools and the CapabilityProfile are not adapted yet: the profile is mostly empty for Klipper.
