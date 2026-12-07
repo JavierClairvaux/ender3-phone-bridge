@@ -108,6 +108,12 @@ class KlipperConnection(
         host?.callAttr("info_json")?.let { JSONObject(it.toString()).toMap() } ?: emptyMap()
     } catch (e: Exception) { mapOf("info_error" to e.message) }
 
+    override fun klipperProfile(): JSONObject? {
+        val h = host ?: return null
+        return try { JSONObject(h.callAttr("profile_json", 5.0).toString()) }
+        catch (e: Exception) { JSONObject().put("state", "unknown").put("state_message", "profile query failed: ${e.message}").put("errors", org.json.JSONArray().put(e.message ?: "error")) }
+    }
+
     override fun info(): Map<String, Any?> {
         val usb = io as? AndroidUsbIo
         return mapOf("backend" to kind, "open" to isOpen, "safety_lock" to readOnlyLock(), "lines_written" to linesWritten,

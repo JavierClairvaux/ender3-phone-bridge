@@ -1,12 +1,18 @@
 package com.javcabr.printerbridge.server.mcp
 
 import com.javcabr.printerbridge.printer.BusyException
+import com.javcabr.printerbridge.printer.CapabilityProfile
+import com.javcabr.printerbridge.printer.KlipperCompat
 import com.javcabr.printerbridge.printer.RealPrinterConnection
 import com.javcabr.printerbridge.printer.SafetyLockException
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** Batch 0: raw G-code, the capability profile and version information. */
+/**
+ * Batch 0: raw G-code, the capability profile and version information. Works on Marlin and on Klipper (klippy inside
+ * the app, Marlin-dialect G-code port): on Klipper the profile comes from klippy, Marlin-only commands come back as
+ * `supported:false` with an `alternative`, and nothing but reports and the way out of a fault is sent while klippy is not ready.
+ */
 object FoundationTools : ToolGroup {
     /** Motion words whose `ok` comes when the move is queued, not finished: `wait_for_moves` follows them with M400. */
     private val QUEUED_MOVES = setOf("G0", "G1", "G2", "G3", "G5")
@@ -21,26 +27,38 @@ object FoundationTools : ToolGroup {
                 "A command the firmware is known not to have (see board_info known_missing_commands), or a probe command (G29, G30, G31, G32, M401, M402) when the board reports no Z probe, is not sent and comes back as supported:false. " +
                 "`wait_for_moves` follows G0/G1/G2/G3/G5 with M400 so the reply means the move finished. " +
                 "`stop_on_error` (default true) stops the list at the first refused or failed command; the rest are listed as skipped. " +
+                "On a Klipper printer: Marlin-only commands (M500, M503, M211, M420, M421, G29, G30, M206, M851, M290, M900 ...) are not sent and come back supported:false with an `alternative` (text, never run); " +
+                "Klipper errors (`!! ...`) come back as ok:false with the message; while klippy is not `ready` (shutdown, error, startup) only reports (M105, M114, M115, STATUS, GET_POSITION) and FIRMWARE_RESTART/RESTART are sent; " +
+                "FIRMWARE_RESTART, RESTART, SAVE_CONFIG and M112 need `confirm: true` (SAVE_CONFIG and the restarts stop klippy, heaters go off). " +
                 "Prefer a dedicated tool when there is one: this does no clamping to soft limits or lifting before XY moves.",
             Schema.obj(
                 "command" to Schema.str("One G-code line, e.g. \"M105\""),
                 "commands" to Schema.strArray("Several lines, sent one after another"),
                 "wait_for_moves" to Schema.bool("Send M400 after G0/G1/G2/G3/G5 (default false)"),
                 "stop_on_error" to Schema.bool("Stop at the first refused or failed command (default true)"),
+                "confirm" to Schema.bool("Klipper: required for FIRMWARE_RESTART, RESTART, SAVE_CONFIG and M112 (they restart or stop klippy)"),
             )) { a -> sendGcode(ctx, a) },
         McpTool("board_info",
-            "What this printer can do: firmware name/version and build date, machine type, the M115 capability map, soft limits and bed size (M211), " +
-                "probe present, leveling/mesh state (M503), SD, emergency parser, temperature autoreport, known_missing_commands (learned from " +
-                "'Unknown command' answers) and the matching known-board quirks. Built when the printer connects; no printer connected gives supported:false.",
+            "What this printer can do: firmware (marlin or klipper) with version, backend and host, soft limits and bed size, probe present, leveling/mesh state, " +
+                "SD, emergency parser, known_missing_commands (learned from 'Unknown command' answers) and the matching known-board quirks. " +
+                "Marlin: the M115 capability map, M211 limits and M503 settings, read when the printer connects. " +
+                "Klipper: read from klippy itself and refreshed on every call: `klippy` block with state (ready/startup/shutdown/error) and message, MCU, probe type and x/y/z offsets, " +
+                "bed_mesh profiles and grid, heater min/max temperatures, safe_z_home, max_velocity, max_accel; limits are the stepper position limits. " +
+                "No printer connected gives supported:false.",
             Schema.obj()) { board(ctx) },
         McpTool("server_info",
-            "Version information: app version name/code and git commit, MCP schema_version and supported protocol versions, backend and printer profile name.",
+            "Version information: app version name/code and git commit, MCP schema_version and supported protocol versions, backend (connection kind), firmware (marlin or klipper), " +
+                "for Klipper its version and `host: in-app` (klippy runs inside the app), and the printer profile name.",
             Schema.obj()) { serverInfo(ctx) },
     )
 
     private fun board(ctx: ToolContext): JSONObject {
         val p = ctx.ctl().profile ?: return McpResults.unsupported("no printer profile yet: the printer is not connected (connection state: ${ctx.ctl().connState})", "connected printer")
-        return McpResults.ok(p.toJson(), p.notes)
+        if (!p.isKlipper) return McpResults.ok(p.toJson(), p.notes)
+        ctx.ctl().refreshKlipperProfile()
+        val warnings = ArrayList(p.notes)
+        if (p.klipperState != "ready") warnings.add("klippy is not ready (state ${p.klipperState}): ${p.klipper?.optString("state_message")}; motion and heating are refused until it is")
+        return McpResults.ok(p.toJson(), warnings)
     }
 
     fun serverInfo(ctx: ToolContext): JSONObject {
@@ -52,6 +70,13 @@ object FoundationTools : ToolGroup {
                 .put("protocol_versions", JSONArray(com.javcabr.printerbridge.server.McpHandler.SUPPORTED.sorted()))
                 .put("latest_protocol_version", com.javcabr.printerbridge.server.McpHandler.LATEST))
             .put("backend", ctl.connection()?.kind ?: JSONObject.NULL)
+            .put("firmware", if (p == null) JSONObject.NULL else if (p.isKlipper) "klipper" else p.board.kind)
+            .also { o -> if (p?.isKlipper == true) {
+                ctl.refreshKlipperProfile()
+                o.put("klipper_version", p.klipper?.optString("version")?.takeIf { it.isNotEmpty() } ?: p.board.version ?: JSONObject.NULL)
+                o.put("host", "in-app")
+                o.put("klippy_state", p.klipperState ?: JSONObject.NULL)
+            } }
             .put("connection_state", ctl.connState)
             .put("printer_profile", p?.let { it.boardKey ?: it.board.firmwareName } ?: JSONObject.NULL))
     }
@@ -66,15 +91,16 @@ object FoundationTools : ToolGroup {
         if (cmds.size > 200) return McpResults.failed("at most 200 commands per call (got ${cmds.size})")
         val waitMoves = a.optBoolean("wait_for_moves", false)
         val stopOnError = a.optBoolean("stop_on_error", true)
+        val confirm = a.optBoolean("confirm", false)
 
         val results = JSONArray()
         val skipped = JSONArray()
         var stopped = false
         for (raw in cmds) {
             if (stopped) { skipped.put(raw); continue }
-            val r = one(ctx, raw.trim())
+            val r = one(ctx, raw.trim(), confirm)
             if (waitMoves && r.optBoolean("ok") && RealPrinterConnection.commandWord(raw) in QUEUED_MOVES) {
-                val w = one(ctx, "M400")
+                val w = one(ctx, "M400", false)
                 r.put("moves_finished", w.optBoolean("ok"))
                 if (!w.optBoolean("ok")) r.put("ok", false).put("error", "M400 after the move failed: ${w.optString("error")}")
             }
@@ -88,22 +114,39 @@ object FoundationTools : ToolGroup {
     }
 
     /** Send one line; never throws. */
-    private fun one(ctx: ToolContext, cmd: String): JSONObject {
+    private fun one(ctx: ToolContext, cmd: String, confirm: Boolean): JSONObject {
         val word = RealPrinterConnection.commandWord(cmd)
         ctx.requireCommand(word)?.let { return it.put("command", cmd).put("sent", false) }
+        ctx.ctl().profile?.takeIf { it.isKlipper }?.let { p -> klipperGate(ctx, p, cmd, word, confirm)?.let { return it } }
         // only a definite Cap:Z_PROBE:0 blocks it: a short M115 list (capability not reported) must not stop a real probe
         if (word in PROBE_COMMANDS && ctx.ctl().profile?.cap("Z_PROBE") == false)
             ctx.requireCap("Z_PROBE")?.let { return it.put("command", cmd).put("sent", false) }
         return try {
             val reply = ctx.ctl().sendGcode(cmd).optJSONArray("reply") ?: JSONArray()
             val lines = (0 until reply.length()).map { reply.getString(it) }
-            val bad = lines.firstOrNull { it.startsWith("Error:") || it.contains("Unknown command") }
+            // Marlin: `Error:...`; Klipper: `!! ...` (always followed by ok) and `// Unknown command:"X"`. Both come back as the same error shape.
+            val bad = lines.firstOrNull { it.startsWith("Error:") || it.startsWith("!!") || it.contains("Unknown command") }
             JSONObject().put("command", cmd).put("sent", true).put("ok", bad == null).put("reply", JSONArray(lines))
-                .also { if (bad != null) it.put("error", bad) }
+                .also { if (bad != null) it.put("error", if (bad.startsWith("!!")) "Error:" + bad.removePrefix("!!").trim() else bad) }
         } catch (e: Exception) {
             val refused = e is BusyException || e is SafetyLockException
             JSONObject().put("command", cmd).put("ok", false).put("refused", refused)
                 .put("error", e.message ?: e.javaClass.simpleName).also { if (refused) it.put("sent", false) }
         }
+    }
+
+    /**
+     * Klipper only, before anything is sent: `confirm` for the commands that restart or stop klippy, and nothing but reports and the way
+     * out of a fault while klippy is not `ready`. Returns the refusal, or null to go ahead.
+     */
+    private fun klipperGate(ctx: ToolContext, p: CapabilityProfile, cmd: String, word: String, confirm: Boolean): JSONObject? {
+        fun refusal(msg: String) = JSONObject().put("command", cmd).put("ok", false).put("refused", true).put("sent", false).put("error", msg)
+        if (word in KlipperCompat.NEEDS_CONFIRM && !confirm)
+            return refusal("$word restarts or stops klippy (heaters go off, the board link has to come back): repeat with confirm: true")
+        ctx.ctl().refreshKlipperProfile()
+        val state = p.klipperState ?: "unknown"
+        if (state != "ready" && word !in KlipperCompat.ALLOWED_WHEN_NOT_READY)
+            return refusal("klippy is not ready (state $state: ${p.klipper?.optString("state_message") ?: "no message"}); only reports and FIRMWARE_RESTART / RESTART are sent until it is ready")
+        return null
     }
 }

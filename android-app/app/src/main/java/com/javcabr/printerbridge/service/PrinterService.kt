@@ -22,6 +22,8 @@ import android.os.SystemClock
 import android.util.Log
 import com.javcabr.printerbridge.notify.TelegramNotifier
 import com.javcabr.printerbridge.printer.ControllerEvents
+import com.javcabr.printerbridge.printer.FakeKlipper
+import com.javcabr.printerbridge.printer.FakeKlipperConnection
 import com.javcabr.printerbridge.printer.FakeMarlin
 import com.javcabr.printerbridge.printer.QuirkRegistry
 import com.javcabr.printerbridge.printer.FakePrinterConnection
@@ -64,7 +66,7 @@ import java.net.NetworkInterface
  *
  * adb control (all extras optional):
  *   am start-foreground-service -n <pkg>/com.javcabr.printerbridge.service.PrinterService \
- *     --es backend fake|real|sim-usb|sim-cdc|sim-klipper --ez idle_temp_poll false --el real_settle_ms 4000 \
+ *     --es backend fake|real|sim-usb|sim-cdc|sim-klipper|fake-klipper --ez idle_temp_poll false --el real_settle_ms 4000 \
  *     --ez auto_connect false --ez connect true | --ez disconnect true | --ez stop true
  */
 class PrinterService : Service(), ControllerEvents, BridgeHost {
@@ -217,6 +219,8 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
                 { SimCdcUsbIo(FakeMarlin.shared, requireDtr = true) }, { false }, settings.realSettleMs)
             // klippy against its own fake MCU: the whole Klipper path (Python glue, Kotlin backend, controller) with no board.
             "sim-klipper" -> KlipperConnection("sim-klipper", this, null, { false })
+            // text-level fake of klippy's G-code port (no Python, no klippy): tests the app's Klipper paths on any build
+            "fake-klipper" -> FakeKlipperConnection(FakeKlipper.shared)
             // the same relay to a real board, with Klipper's own firmware (host build) as the board
             "sim-klipper-usb" -> KlipperConnection("sim-klipper-usb", this, { SimKlipperUsbIo(settings.simMcuAddress) }, { false }, simBoard = true)
             // The printer over USB. The board is detected from its USB ids: a CH340 uses the Python driver
@@ -276,6 +280,7 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
         when {
             c is FakePrinterConnection && kind == "disconnect" -> c.simulateDisconnect()
             c.kind == "fake" || c.kind == "sim-usb" || c.kind == "sim-cdc" -> FakeMarlin.shared.triggerError(kind)
+            c is FakeKlipperConnection -> FakeKlipper.shared.triggerError(kind)
             else -> throw IllegalStateException("simulated errors are only available on the fake / sim-usb / sim-cdc backends")
         }
         return JSONObject().put("triggered", kind).put("backend", c.kind)

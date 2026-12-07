@@ -76,7 +76,27 @@ relies on GNU ld section handling), so the simulated MCU runs on the laptop.
   (`QUERY_ENDSTOPS`, `HELP`) and all of `FIRMWARE_RESTART`, `SAVE_CONFIG`, `SET_*`, so the lock holds.
 * Not supported in Chaquopy: features that fork with `multiprocessing` (delta calibration, input shaper, accelerometers).
   Bed mesh, probing and PID calibration do not.
-* Marlin-specific MCP tools and the CapabilityProfile are not adapted yet: the profile is mostly empty for Klipper.
+* MCP batch 0 is adapted (see "MCP on Klipper" below). The Marlin-specific tools of later batches (3, 4, 7) are not.
+
+## MCP on Klipper (batch 0)
+
+`board_info` is built from klippy itself, not from M115/M211/M503: `KlipperHost.profile_json()` (Python) collects, on klippy's
+reactor thread, the state and message, version, probe type and x/y/z offsets, bed_mesh profiles and grid, heater min/max temperature,
+stepper limits, `max_velocity`/`max_accel`, `safe_z_home` and the MCU. `PrinterConnection.klipperProfile()` hands it to
+`CapabilityProfile`, which answers with the same keys as on Marlin (`firmware: "klipper"`, `backend: "klipper"`, `host: "in-app"`,
+`limits`, `mesh_grid`, `probe_present` ...) plus a `klippy` block. It is refreshed on every `board_info`, `server_info` and `send_gcode`
+call, because klippy's state changes after connect.
+
+`send_gcode` on Klipper (`FoundationTools.klipperGate`): a Marlin-only command (`KlipperCompat.MARLIN_ONLY`: M500 M501 M502 M503 M211 M420
+M421 G29 G30 G31 G32 M401 M402 M206 M851 M290 M900 M85 M48 M123) is not sent. It returns
+`{"ok": false, "supported": false, "reason", "needs": "command:M500", "alternative": "SAVE_CONFIG ..."}`; the alternative is text only. `!! ...` replies
+become `ok: false, error: "Error:..."`; `// Unknown command:"X"` is learned into `known_missing_commands` like on Marlin. `FIRMWARE_RESTART`,
+`RESTART`, `SAVE_CONFIG` and `M112` need `confirm: true`. While klippy's state is not `ready` only reports (M105 M114 M115 STATUS GET_POSITION
+HELP) and `FIRMWARE_RESTART`/`RESTART`/`M112` are sent. The job guard and the safety lock are unchanged (STATUS and GET_POSITION without
+arguments count as read-only). Test backend: `fake-klipper` (`printer/FakeKlipper.kt`, no Python), suite `tools/e2e_klipper_fake.py`.
+
+Known bug (unchanged): after a klippy restart the controller stays `halted` until `POST /api/connection` disconnect + connect. Only
+`FIRMWARE_RESTART`/`RESTART` are let through the halted check so the way out exists.
 
 ## Not done / next
 

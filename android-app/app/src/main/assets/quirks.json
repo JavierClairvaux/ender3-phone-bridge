@@ -1,20 +1,42 @@
 {
   "schema": 1,
-  "note": "Known boards and firmware builds. Matching is by substring of the M115 FIRMWARE_NAME (all 'match' strings must appear). 'known_missing_commands' seeds the profile; the app also learns more from 'echo:Unknown command'. 'quirks' texts are filled in by MCP batch 8.",
+  "note": "Known boards and firmware builds. Matching is by substring of the M115 FIRMWARE_NAME (all 'match' strings must appear; the Klipper entry matches any Klipper board and assumes the SKR Mini E3 V3.0 + BLTouch). 'known_missing_commands' seeds the profile; the app also learns more from 'echo:Unknown command'. 'quirks' texts are filled in by MCP batch 8.",
   "boards": [
     {
       "key": "ender3-ch340-marlin-1.1.6.2",
       "name": "Ender 3 stock board (CH340), Marlin 1.1.6.2, no Z probe",
-      "match": ["Marlin 1.1.6.2"],
+      "match": [
+        "Marlin 1.1.6.2"
+      ],
       "known_missing_commands": [],
       "quirks": []
     },
     {
       "key": "skr-mini-e3-v3-btt-bltouch-2022-03-11",
       "name": "SKR Mini E3 V3.0 with BLTouch, BTT firmware (Marlin bugfix-2.0.x, Mar 11 2022 16:29:50)",
-      "match": ["Marlin bugfix-2.0.x", "Mar 11 2022 16:29:50"],
+      "match": [
+        "Marlin bugfix-2.0.x",
+        "Mar 11 2022 16:29:50"
+      ],
       "known_missing_commands": [],
       "quirks": []
+    },
+    {
+      "key": "skr-mini-e3-v3-klipper-bltouch",
+      "name": "SKR Mini E3 V3.0 with BLTouch (Broome mount), Klipper (klippy inside the app)",
+      "match": [
+        "Klipper"
+      ],
+      "known_missing_commands": [],
+      "quirks": [
+        "Print acceleration 1500 is set with SET_VELOCITY_LIMIT ACCEL=1500 in the G-code start; printer.cfg max_accel stays 3000.",
+        "The bed mesh profile \"default\" is loaded at the start (delayed_gcode load_default_mesh); BED_MESH_PROFILE LOAD=default after a SAVE_CONFIG restart.",
+        "Nozzle: target at most 240 C (PTFE-lined hotend); printer.cfg max_temp 250 is the trip point, not a target.",
+        "Z homes on the probe at X154 Y115 (safe_z_home); G28 Z no longer presses the nozzle into the plate.",
+        "No M85 heater cutoff on Klipper (Unknown command); the idle_timeout in printer.cfg is the only automatic heater-off.",
+        "Known bug: after a klippy restart (SAVE_CONFIG, FIRMWARE_RESTART, RESTART) the app shows halted:true until a disconnect and connect through POST /api/connection.",
+        "Marlin-only commands (M500, M503, M211, M420, M421, G29, G30, M206, M851, M290, M900) do not exist: see the alternative returned with supported:false."
+      ]
     }
   ]
 }

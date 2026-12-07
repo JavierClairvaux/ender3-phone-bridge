@@ -17,13 +17,16 @@ class BoardInfo(
     val machineType: String?,
     val uuid: String?,
     val capabilities: Map<String, Boolean>,
+    /** `FIRMWARE_VERSION:` of the M115 reply; Klipper prints its git version there (Marlin does not use it). */
+    val firmwareVersion: String? = null,
 ) {
-    /** The version word after "Marlin " (`1.1.6.2`, `bugfix-2.0.x`, `2.1.2.5`), or null if it is not Marlin. */
+    /** The version word after "Marlin " (`1.1.6.2`, `bugfix-2.0.x`, `2.1.2.5`); for Klipper its `FIRMWARE_VERSION`; else null. */
     val version: String? = firmwareName?.let { Regex("^Marlin\\s+(\\S+)").find(it)?.groupValues?.get(1) }
+        ?: if (firmwareName?.contains("klipper", ignoreCase = true) == true) firmwareVersion else null
 
     /** "marlin-1.1", "marlin-2.x", "marlin" (version not recognised) or "unknown". */
     val family: String = when {
-        version == null -> "unknown"
+        version == null || firmwareName?.contains("klipper", ignoreCase = true) == true -> "unknown"
         version.startsWith("1.1") -> "marlin-1.1"
         Regex("^(?:[a-z]+-)?2\\.[0-9x]").containsMatchIn(version) -> "marlin-2.x"
         else -> "marlin"
@@ -91,7 +94,8 @@ class BoardInfo(
                 val m = Regex("^\\s*Cap:([A-Z0-9_]+):([01])\\s*$").find(l) ?: continue
                 caps[m.groupValues[1]] = m.groupValues[2] == "1"
             }
-            return BoardInfo(name, machine, uuid, caps)
+            val fwVersion = Regex("FIRMWARE_VERSION:(\\S+)").find(id)?.groupValues?.get(1)
+            return BoardInfo(name, machine, uuid, caps, fwVersion)
         }
     }
 }

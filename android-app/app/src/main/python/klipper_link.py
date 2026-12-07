@@ -354,6 +354,133 @@ class KlipperHost:
         import json
         return json.dumps(self.info())
 
+    # ---------------------------------------------------------------- capability profile (MCP board_info)
+    def profile_json(self, timeout_s=5.0):
+        """What klippy itself knows about this printer, as JSON: state and message, version, probe and offsets, bed
+        mesh, heater limits, stepper limits, velocity/acceleration, safe_z_home, MCU. Collected on klippy's reactor
+        thread (its objects are not thread safe); every part is optional and a failure is listed under "errors"
+        instead of failing the whole report. Replaces the Marlin M115/M211/M503 probing, which Klipper does not have."""
+        import json
+        p = self._printer
+        if p is None or not self.alive():
+            return json.dumps({"state": "stopped", "state_message": self.error or "klippy is not running", "errors": ["klippy not running"]})
+        box, done = {}, threading.Event()
+
+        def collect(eventtime):
+            try:
+                box["r"] = _collect_profile(p, eventtime, self.version)
+            except BaseException as e:  # noqa
+                box["r"] = {"errors": ["%s: %s" % (type(e).__name__, e)]}
+            done.set()
+        try:
+            p.get_reactor().register_async_callback(collect)
+        except Exception as e:  # noqa
+            return json.dumps({"state": "unknown", "state_message": str(e), "errors": ["reactor: %s" % e]})
+        if not done.wait(timeout_s):
+            return json.dumps({"state": "unknown", "state_message": "klippy did not answer within %.0f s" % timeout_s,
+                               "errors": ["timeout"]})
+        return json.dumps(box["r"], default=str)
+
+
+def _collect_profile(p, eventtime, bundled_version):
+    """Runs on klippy's reactor thread. See KlipperHost.profile_json."""
+    errors = []
+
+    def part(name, fn, default=None):
+        try:
+            return fn()
+        except Exception as e:  # noqa
+            errors.append("%s: %s: %s" % (name, type(e).__name__, e))
+            return default
+
+    def num(v):
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+    msg, category = p.get_state_message()
+    out = {"state": category, "state_message": msg, "version": bundled_version}
+    out["version"] = part("version", lambda: p.get_start_args().get("software_version") or bundled_version, bundled_version)
+    cfg = part("config", lambda: p.lookup_object("configfile").get_status(eventtime)["settings"], {}) or {}
+    out["config_file"] = part("config_file", lambda: p.get_start_args().get("config_file"))
+
+    def pair(v):
+        if isinstance(v, str):
+            v = [x for x in v.replace(",", " ").split() if x]
+        try:
+            return [float(v[0]), float(v[1])]
+        except Exception:  # noqa
+            return None
+
+    # --- probe
+    def probe():
+        for name in ("bltouch", "probe"):
+            o = p.lookup_object(name, None)
+            if o is not None:
+                x, y, z = o.get_offsets()
+                return {"present": True, "type": name, "x_offset": num(x), "y_offset": num(y), "z_offset": num(z),
+                        "samples": num((cfg.get(name) or {}).get("samples"))}
+        return {"present": False, "type": None}
+    out["probe"] = part("probe", probe, {"present": False, "type": None})
+
+    # --- bed mesh
+    def mesh():
+        bm = p.lookup_object("bed_mesh", None)
+        if bm is None:
+            return {"present": False}
+        st = bm.get_status(eventtime)
+        res = {"present": True, "profile_name": st.get("profile_name") or None,
+               "profiles": sorted((st.get("profiles") or {}).keys()),
+               "mesh_min": list(st.get("mesh_min") or []) or None, "mesh_max": list(st.get("mesh_max") or []) or None}
+        mm = st.get("mesh_matrix") or [[]]
+        flat = [v for row in mm for v in row]
+        res["grid"] = [len(mm[0]), len(mm)] if flat else None
+        res["z_min"] = min(flat) if flat else None
+        res["z_max"] = max(flat) if flat else None
+        c = cfg.get("bed_mesh") or {}
+        res["probe_count"] = c.get("probe_count")
+        res["algorithm"] = c.get("algorithm")
+        return res
+    out["bed_mesh"] = part("bed_mesh", mesh, {"present": False})
+
+    # --- heaters
+    heaters = {}
+    for name in ("extruder", "heater_bed"):
+        c = cfg.get(name)
+        if c:
+            heaters[name] = {"min_temp": num(c.get("min_temp")), "max_temp": num(c.get("max_temp"))}
+    out["heaters"] = heaters
+
+    # --- limits, speed
+    def limits():
+        th = p.lookup_object("toolhead")
+        st = th.get_status(eventtime)
+        lo, hi = st.get("axis_minimum"), st.get("axis_maximum")
+        res = {}
+        for i, a in enumerate("xyz"):
+            res[a + "_min"] = num(lo[i]) if lo is not None else None
+            res[a + "_max"] = num(hi[i]) if hi is not None else None
+        out["max_velocity"] = num(st.get("max_velocity"))
+        out["max_accel"] = num(st.get("max_accel"))
+        out["square_corner_velocity"] = num(st.get("square_corner_velocity"))
+        out["homed_axes"] = st.get("homed_axes")
+        return res
+    out["limits"] = part("limits", limits, {})
+    if not out["limits"]:
+        out["limits"] = {a + "_" + k: num((cfg.get("stepper_" + a) or {}).get("position_" + k)) for a in "xyz" for k in ("min", "max")}
+
+    # --- safe_z_home, mcu
+    szh = cfg.get("safe_z_home")
+    out["safe_z_home"] = {"xy": pair(szh.get("home_xy_position")), "z_hop": num(szh.get("z_hop"))} if szh else None
+
+    def mcu():
+        m = p.lookup_object("mcu")
+        st = m.get_status(eventtime)
+        return {"name": "mcu", "version": st.get("mcu_version"), "serial": (cfg.get("mcu") or {}).get("serial"),
+                "baud": (cfg.get("mcu") or {}).get("baud")}
+    out["mcu"] = part("mcu", mcu, {"name": "mcu"})
+    out["printer"] = {k: cfg.get("printer", {}).get(k) for k in ("kinematics", "max_velocity", "max_accel")} if cfg.get("printer") else None
+    out["errors"] = errors
+    return out
+
 
 def create(klippy_dir, config_path, log_path, io=None, cdc=None, sim_dict=None, sim_out=None, version=None):
     h = KlipperHost(klippy_dir, config_path, log_path, io, cdc, sim_dict, sim_out, version)

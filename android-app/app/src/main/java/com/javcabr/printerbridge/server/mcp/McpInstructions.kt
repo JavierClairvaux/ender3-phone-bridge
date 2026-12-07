@@ -7,10 +7,23 @@ import com.javcabr.printerbridge.printer.RealPrinterConnection
 object McpInstructions {
     fun build(ctl: PrinterController): String {
         val sb = StringBuilder("Controls a 3D printer through an Android phone bridge (the app on the phone talks USB to the board). ")
-        val p = ctl.profile
+        val p = if (ctl.profile?.isKlipper == true) ctl.refreshKlipperProfile() else ctl.profile
         if (p == null) {
             sb.append("No printer is connected right now (connection: ${ctl.connState}), so the board is unknown: call get_status, and board_info once it connects. ")
+        } else if (p.isKlipper) {
+            sb.append("Active firmware: KLIPPER (klippy runs inside the app; the app speaks its Marlin-dialect G-code port, there is no Moonraker). ")
+            sb.append("Connected board: ${p.quirk?.name ?: "Klipper (not in the quirks registry)"}. ")
+            val k = p.klipper
+            sb.append("klippy state: ${p.klipperState ?: "unknown"}${k?.optString("version")?.takeIf { it.isNotEmpty() }?.let { ", version $it" } ?: ""}. ")
+            if (p.klipperState != "ready") sb.append("klippy is NOT ready: motion and heating are refused, only reports and FIRMWARE_RESTART/RESTART (confirm: true) are sent. ")
+            val l = p.limits
+            if (l.isNotEmpty()) sb.append("Stepper limits: X ${fmt(l["x_min"] ?: 0.0)}..${fmt(l["x_max"] ?: 0.0)}, Y ${fmt(l["y_min"] ?: 0.0)}..${fmt(l["y_max"] ?: 0.0)}, Z ${fmt(l["z_min"] ?: 0.0)}..${fmt(l["z_max"] ?: 0.0)} mm. ")
+            sb.append(if (p.probePresent) "A Z probe is present (${k?.optJSONObject("probe")?.optString("type") ?: "probe"}); " else "There is no probe in printer.cfg; ")
+            sb.append(if (p.hasCap("AUTOLEVEL")) "bed_mesh is configured${k?.optJSONObject("bed_mesh")?.optString("profile_name")?.takeIf { it.isNotEmpty() && it != "null" }?.let { " (profile $it loaded)" } ?: " (no profile loaded)"}. " else "no bed mesh. ")
+            sb.append("Marlin-only commands (M500, M503, M211, M420, M421, G29, G30, M206, M851, M290, M900 ...) do not exist here: they come back supported:false with an `alternative` (the Klipper command, text only). ")
+            sb.append("Klipper errors (`!! ...`) come back as ok:false. SAVE_CONFIG, RESTART and FIRMWARE_RESTART restart klippy and need confirm: true. ")
         } else {
+            sb.append("Active firmware: ${p.board.kind.replaceFirstChar { it.uppercase() }} (the app's own Marlin protocol layer talks to the board). ")
             sb.append("Connected board: ${p.quirk?.name ?: "${p.board.firmwareName ?: "unknown firmware"} (not in the quirks registry)"}. ")
             val bed = p.limits.let { l -> if (l.containsKey("x_max") && l.containsKey("y_max")) "Soft limits (M211, not necessarily the physical bed): X ${fmt(l["x_min"] ?: 0.0)}..${fmt(l["x_max"]!!)}, Y ${fmt(l["y_min"] ?: 0.0)}..${fmt(l["y_max"]!!)}, Z up to ${fmt(l["z_max"] ?: 0.0)} mm. " else "" }
             sb.append(bed)
@@ -22,10 +35,10 @@ object McpInstructions {
             })
             if (p.settings.containsKey("m206_z")) sb.append("Home offset M206 Z${fmt(p.settings["m206_z"]!!)}. ")
         }
-        val lock = ctl.connection()?.let { if (it.allowsMotion()) "OFF (motion and heaters allowed)" else "ON (only read-only commands are sent: ${RealPrinterConnection.READ_ONLY.joinToString()}, M211 without arguments)" }
+        val lock = ctl.connection()?.let { if (it.allowsMotion()) "OFF (motion and heaters allowed)" else "ON (only read-only commands are sent: ${RealPrinterConnection.READ_ONLY.joinToString()}, M211 without arguments${if (p?.isKlipper == true) ", STATUS and GET_POSITION without arguments" else ""})" }
         if (lock != null) sb.append("Real-printer safety lock: $lock. ")
         sb.append("While a print is queued, printing or paused, home, motion and heater commands are refused. ")
-        sb.append("Start with get_status. board_info lists the capabilities; a tool that the firmware cannot support returns {\"ok\": false, \"supported\": false, \"reason\", \"needs\"} instead of sending the command. ")
+        sb.append("Start with get_status. board_info lists the capabilities; a tool that the firmware cannot support returns {\"ok\": false, \"supported\": false, \"reason\", \"needs\"} (on Klipper also \"alternative\") instead of sending the command. ")
         sb.append("send_gcode runs raw G-code. start_print needs a file from list_files. ")
         sb.append("An operating guide resource (printer://operating-guide) is planned but not available yet.")
         return sb.toString()

@@ -241,7 +241,25 @@ class PrinterController(
         val q = quirks.find(b.firmwareName)
         if (q == null) notes.add("firmware build not in the quirks registry")
         say("profile: board=${q?.key ?: "unknown"} limits=${CapabilityProfile.parseLimits(m211)} notes=$notes")
-        return CapabilityProfile(b, q, m211, m503, notes)
+        // Klipper: M211/M503/M115 capability lines do not exist; klippy itself is asked (no G-code involved).
+        val kp = if (b.kind == "klipper") conn?.klipperProfile() else null
+        if (b.kind == "klipper" && kp == null) notes.add("this Klipper backend did not report klippy's state (no profile details)")
+        return CapabilityProfile(b, q, m211, m503, notes, kp)
+    }
+
+    /**
+     * Klipper only: ask klippy again (its state changes after connect: ready, shutdown ...). Does no G-code, so it is safe
+     * from any thread and while a job runs. Returns the profile (null when not connected). A klippy that does not answer
+     * is recorded as state `unknown`, and a halted controller as `shutdown`.
+     */
+    fun refreshKlipperProfile(): CapabilityProfile? {
+        val p = profile ?: return null
+        if (!p.isKlipper) return p
+        val c = conn
+        if (c != null && c.isOpen) c.klipperProfile()?.let { p.updateKlipper(it) }
+        if (halted && p.klipperState == "ready") p.updateKlipper(JSONObject(p.klipper.toString()).put("state", "shutdown")
+            .put("state_message", "the controller saw a Klipper fault (// Klipper state: Shutdown/Disconnect); FIRMWARE_RESTART, then reconnect"))
+        return p
     }
 
     fun disconnect(): JSONObject = call("disconnect", 10_000) {
@@ -357,7 +375,7 @@ class PrinterController(
 
     /** Send one ad-hoc command and return the reply lines. While a job is active, only M105/M114/M115/M119/M503. */
     fun sendGcode(cmd: String): JSONObject {
-        if (!RealPrinterConnection.isReadOnly(cmd)) refuseIfJobActive(gcode = true)
+        if (!readOnlyForBoard(cmd)) refuseIfJobActive(gcode = true)
         return gcodeTask(cmd)
     }
 
@@ -368,11 +386,15 @@ class PrinterController(
         // Any active job state (queued/printing/pausing/paused/resuming) owns the machine: a paused
         // job is parked and will move back to its saved position on resume, so manual motion or
         // heater changes in between would ruin the print or crash the head.
-        if (j != null && j.state.active && !RealPrinterConnection.isReadOnly(cmd))
+        if (j != null && j.state.active && !readOnlyForBoard(cmd))
             throw BusyException("refused: a print job is ${j.state.wire}; only read-only commands " +
                 "(${RealPrinterConnection.READ_ONLY.joinToString()}, M211 without arguments) are allowed until it is done or cancelled")
         JSONObject().put("command", cmd).put("reply", JSONArray(sendAndWait(cmd.trim(), numbered = false)))
     } as JSONObject
+
+    /** Read-only for the guard: Marlin's set, plus Klipper's STATUS and GET_POSITION (no arguments) when the board runs Klipper. */
+    fun readOnlyForBoard(cmd: String): Boolean =
+        if (profile?.isKlipper == true) KlipperConnection.isReadOnly(cmd) else RealPrinterConnection.isReadOnly(cmd)
 
     /** Deliberate board reboot (DTR pulse on real hardware). Never called implicitly. */
     fun resetBoard(): JSONObject {
@@ -814,7 +836,9 @@ class PrinterController(
      */
     private fun sendAndWait(cmd: String, numbered: Boolean, poke: Boolean = true, maxWaitMs: Long = 0): List<String> {
         val c = conn ?: throw IOException("not connected")
-        if (halted && RealPrinterConnection.commandWord(cmd) != "M115") throw PrinterHaltedException("printer is halted")
+        // Klipper: after a fault FIRMWARE_RESTART/RESTART is the way out, so they pass (the controller stays halted until the next connect)
+        if (halted && RealPrinterConnection.commandWord(cmd) != "M115" &&
+            !(profile?.isKlipper == true && RealPrinterConnection.commandWord(cmd) in setOf("FIRMWARE_RESTART", "RESTART"))) throw PrinterHaltedException("printer is halted")
         val payload = if (numbered) {
             lineNo++
             val body = "N$lineNo $cmd"

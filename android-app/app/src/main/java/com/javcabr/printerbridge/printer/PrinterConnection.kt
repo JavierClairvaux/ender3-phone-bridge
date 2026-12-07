@@ -1,5 +1,6 @@
 package com.javcabr.printerbridge.printer
 
+import org.json.JSONObject
 import java.io.IOException
 
 /**
@@ -39,6 +40,13 @@ interface PrinterConnection {
 
     /** Diagnostic info for /api/connection and the dashboard. */
     fun info(): Map<String, Any?>
+
+    /**
+     * Klipper backends only: what klippy itself reports (state, version, probe, mesh, limits ...), as the JSON of
+     * `klipper_link.profile_json`. Null for a Marlin backend (the capability profile then comes from M115/M211/M503).
+     * Never talks G-code and never throws.
+     */
+    fun klipperProfile(): JSONObject? = null
 }
 
 /** Raised when a command is refused by the real-hardware safety lock. */
