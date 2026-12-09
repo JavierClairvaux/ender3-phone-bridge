@@ -14,11 +14,17 @@ import org.json.JSONObject
  * and accepts notifications with 202. The tools themselves live in `server/mcp/`
  * (one file per group, listed in [McpRegistry]).
  */
-class McpHandler(private val ctl: () -> PrinterController, private val appInfo: () -> JSONObject = { JSONObject() }) {
+class McpHandler(
+    private val ctl: () -> PrinterController,
+    private val appInfo: () -> JSONObject = { JSONObject() },
+    private val phone: () -> JSONObject = { JSONObject() },
+    private val service: () -> JSONObject = { JSONObject() },
+    private val reconnect: () -> JSONObject = { throw IllegalStateException("reconnect is not available here") },
+) {
 
     data class Reply(val status: Int, val body: String?)
 
-    private val registry = McpRegistry(ToolContext(ctl, appInfo))
+    private val registry = McpRegistry(ToolContext(ctl, appInfo, phone, service, reconnect))
 
     fun handle(body: String): Reply {
         val parsed = try { JSONObject(body) } catch (e: Exception) {

@@ -47,6 +47,16 @@ interface PrinterConnection {
      * Never talks G-code and never throws.
      */
     fun klipperProfile(): JSONObject? = null
+
+    /**
+     * Klipper backends only: klippy's live state read in-process (`klipper_link.status_json`): temperatures, toolhead position and
+     * homed axes, fans, probe, bed mesh, stepper enables, gcode offsets and the settings `get_settings` reports. No G-code, so it
+     * is safe while a job runs. Null on Marlin. A failure comes back as a JSON object with an `error` key, never as an exception.
+     */
+    fun klipperStatus(): JSONObject? = null
+
+    /** Klipper backends only: query every endstop and the probe in-process (waits for klippy's G-code mutex). Null on Marlin. */
+    fun klipperEndstops(): JSONObject? = null
 }
 
 /** Raised when a command is refused by the real-hardware safety lock. */

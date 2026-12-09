@@ -325,6 +325,7 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
                     .put("firmware_hint", f.hint.name.lowercase())
             } ?: JSONObject.NULL)
             .put("real_safety_lock", settings.realSafetyLock)
+            .put("phone", PhoneStatus.collect(this, File(filesDir, "gcode")))
     }
 
     // ------------------------------------------------------------------ ControllerEvents
@@ -338,6 +339,11 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
 
     override fun onPrinterError(message: String) {
         telegram.notify("printer_error", "[Printer Bridge] Printer error: $message")
+        handler.post { updateNotification(force = true) }
+    }
+
+    override fun onNotice(kind: String, message: String) {
+        telegram.notify(kind, "[Printer Bridge] $message")
         handler.post { updateNotification(force = true) }
     }
 

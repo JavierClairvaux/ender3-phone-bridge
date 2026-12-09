@@ -19,7 +19,8 @@ class McpRegistry(ctx: ToolContext) {
         private val GROUPS: List<ToolGroup> = listOf(
             CoreTools,
             FoundationTools,
-            // batch 1: HeatMotionTools, batch 2: AsyncTools, ... (one file each)
+            HeatMotionTools,
+            // batch 2: AsyncTools, ... (one file each)
         )
     }
 }

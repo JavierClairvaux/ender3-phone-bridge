@@ -5,4 +5,7 @@
     <!-- STMicroelectronics Virtual COM Port (SKR Mini E3 V3.0, native USB CDC): 0x0483 = 1155, 0x5740 = 22336.
          Keep in step with UsbCatalog.KNOWN. -->
     <usb-device vendor-id="1155" product-id="22336" />
+    <!-- Klipper's USB CDC firmware (SKR Mini E3 V3.0 running Klipper): 0x1d50 = 7504, 0x614e = 24910. Without this line Android does not
+         offer "Use by default" in the permission dialog for the board, so the grant is lost whenever the app or the board is restarted. -->
+    <usb-device vendor-id="7504" product-id="24910" />
 </resources>

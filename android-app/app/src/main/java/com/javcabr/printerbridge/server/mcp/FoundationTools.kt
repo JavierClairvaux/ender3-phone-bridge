@@ -98,9 +98,9 @@ object FoundationTools : ToolGroup {
         var stopped = false
         for (raw in cmds) {
             if (stopped) { skipped.put(raw); continue }
-            val r = one(ctx, raw.trim(), confirm)
+            val r = one(ctx, raw.trim(), confirm, reconnectAfterRestart = true)
             if (waitMoves && r.optBoolean("ok") && RealPrinterConnection.commandWord(raw) in QUEUED_MOVES) {
-                val w = one(ctx, "M400", false)
+                val w = one(ctx, "M400", false, reconnectAfterRestart = false)
                 r.put("moves_finished", w.optBoolean("ok"))
                 if (!w.optBoolean("ok")) r.put("ok", false).put("error", "M400 after the move failed: ${w.optString("error")}")
             }
@@ -113,8 +113,14 @@ object FoundationTools : ToolGroup {
             .put("warnings", JSONArray())
     }
 
+    /**
+     * Send one line through every gate of batch 0 (known-missing commands, the Klipper gate with confirm and not-ready refusal, probe commands,
+     * the job guard and the safety lock); never throws. Batch 1 and later tools send all their commands through here.
+     */
+    internal fun sendOne(ctx: ToolContext, cmd: String, confirm: Boolean = false): JSONObject = one(ctx, cmd, confirm, reconnectAfterRestart = false)
+
     /** Send one line; never throws. */
-    private fun one(ctx: ToolContext, cmd: String, confirm: Boolean): JSONObject {
+    private fun one(ctx: ToolContext, cmd: String, confirm: Boolean, reconnectAfterRestart: Boolean): JSONObject {
         val word = RealPrinterConnection.commandWord(cmd)
         ctx.requireCommand(word)?.let { return it.put("command", cmd).put("sent", false) }
         ctx.ctl().profile?.takeIf { it.isKlipper }?.let { p -> klipperGate(ctx, p, cmd, word, confirm)?.let { return it } }
@@ -128,11 +134,34 @@ object FoundationTools : ToolGroup {
             val bad = lines.firstOrNull { it.startsWith("Error:") || it.startsWith("!!") || it.contains("Unknown command") }
             JSONObject().put("command", cmd).put("sent", true).put("ok", bad == null).put("reply", JSONArray(lines))
                 .also { if (bad != null) it.put("error", if (bad.startsWith("!!")) "Error:" + bad.removePrefix("!!").trim() else bad) }
+                .also { if (bad == null && reconnectAfterRestart && ctx.ctl().profile?.isKlipper == true && word in KLIPPER_RESTARTS) reconnectAfterKlipperRestart(ctx, it) }
         } catch (e: Exception) {
             val refused = e is BusyException || e is SafetyLockException
             JSONObject().put("command", cmd).put("ok", false).put("refused", refused)
                 .put("error", e.message ?: e.javaClass.simpleName).also { if (refused) it.put("sent", false) }
         }
+    }
+
+    /** After a klippy restart: wait, then rebuild the link; klippy can still be "attempting to connect" the first time, so try up to three times. Returns the last error, or null. */
+    internal fun reconnectWithRetry(ctx: ToolContext): String? {
+        var err: String? = null
+        for (attempt in 1..3) {
+            Thread.sleep(if (attempt == 1) 2500L else 4000L)
+            try { ctx.reconnect(); return null } catch (e: Exception) { err = e.message ?: e.javaClass.simpleName }
+        }
+        return err
+    }
+
+    private val KLIPPER_RESTARTS = setOf("RESTART", "FIRMWARE_RESTART", "SAVE_CONFIG")
+
+    /** klippy restarted itself: without a reconnect the app keeps `halted: true` and refuses everything. Nothing stays homed and the heaters are off. */
+    private fun reconnectAfterKlipperRestart(ctx: ToolContext, r: JSONObject) {
+        val err = reconnectWithRetry(ctx)
+        if (err == null) r.put("restarted", true).put("reconnected", true)
+        else r.put("restarted", true).put("reconnected", false).put("reconnect_error", err)
+        ctx.ctl().profile?.takeIf { it.isKlipper }?.let { ctx.ctl().refreshKlipperProfile() }
+        r.put("klippy_state", ctx.ctl().profile?.klipperState ?: JSONObject.NULL)
+        r.put("note", "klippy restarted: the heaters are off and nothing is homed (position.known is false until home); give the startup script about 10 s to load the saved bed mesh before relying on leveling")
     }
 
     /**

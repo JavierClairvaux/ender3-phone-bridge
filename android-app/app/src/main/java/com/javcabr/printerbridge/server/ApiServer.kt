@@ -49,7 +49,8 @@ class ApiServer(private val context: Context, bindHost: String, port: Int, priva
         JSONObject().put("version_name", BuildConfig.VERSION_NAME).put("version_code", BuildConfig.VERSION_CODE)
             .put("git_commit", BuildConfig.GIT_COMMIT).put("git_dirty", BuildConfig.GIT_DIRTY)
             .put("application_id", BuildConfig.APPLICATION_ID).put("build_type", BuildConfig.BUILD_TYPE)
-    })
+    }, phone = { host.serviceInfo().optJSONObject("phone") ?: JSONObject() }, service = { host.serviceInfo() },
+        reconnect = { host.disconnectPrinter(); host.connectBackend(null) })
 
     @Volatile private var filterCache: Pair<List<String>, SourceFilter>? = null
     private fun filter(): SourceFilter {
@@ -233,6 +234,7 @@ class ApiServer(private val context: Context, bindHost: String, port: Int, priva
         return JSONObject().put("backend", st.backend).put("http_port", st.httpPort).put("auto_connect", st.autoConnect)
             .put("keep_awake", st.keepAwake).put("real_safety_lock", st.realSafetyLock).put("real_settle_ms", st.realSettleMs)
             .put("idle_temp_poll", st.idleTempPoll).put("idle_shutdown_s", st.idleShutdownS)
+            .put("nozzle_max_c", st.nozzleMaxC).put("bed_max_c", st.bedMaxC)
             .put("fake_line_delay_ms", st.fakeLineDelayMs).put("fake_time_scale", st.fakeTimeScale)
             .put("fake_inject_resend_every", st.fakeInjectResendEvery).put("telegram", st.telegramJson())
             .put("api_token_set", st.apiToken.isNotEmpty())

@@ -114,6 +114,15 @@ class KlipperConnection(
         catch (e: Exception) { JSONObject().put("state", "unknown").put("state_message", "profile query failed: ${e.message}").put("errors", org.json.JSONArray().put(e.message ?: "error")) }
     }
 
+    override fun klipperStatus(): JSONObject? = pyJson("status_json", 3.0)
+    override fun klipperEndstops(): JSONObject? = pyJson("endstops_json", 10.0)
+
+    private fun pyJson(fn: String, timeoutS: Double): JSONObject? {
+        val h = host ?: return null
+        return try { JSONObject(h.callAttr(fn, timeoutS).toString()) }
+        catch (e: Exception) { JSONObject().put("error", "$fn failed: ${e.message}") }
+    }
+
     override fun info(): Map<String, Any?> {
         val usb = io as? AndroidUsbIo
         return mapOf("backend" to kind, "open" to isOpen, "safety_lock" to readOnlyLock(), "lines_written" to linesWritten,

@@ -79,6 +79,28 @@ class FakeMarlin {
     @Volatile var feedrate = 1500.0
     @Volatile var fan = 0
     @Volatile var coldExtrusionsPrevented = 0
+    // Settings the batch-1 tools write and read back (M206 M851 M92 M301 M304 M204 M420 M900), with an EEPROM that M500 fills, M501 reloads and M502 defaults.
+    @Volatile var m206z = DEFAULTS["m206z"]!!; @Volatile var m851z = DEFAULTS["m851z"]!!; @Volatile var stepsE = DEFAULTS["stepsE"]!!
+    @Volatile var pidHotend = doubleArrayOf(21.03, 1.38, 80.12); @Volatile var pidBed = doubleArrayOf(54.03, 0.77, 948.18)
+    @Volatile var accelPrint = DEFAULTS["accelPrint"]!!; @Volatile var accelTravel = DEFAULTS["accelTravel"]!!
+    @Volatile var levelingOn = true
+    @Volatile var linAdvK = 0.0
+    @Volatile var steppersOn = false
+    /** The BLTouch pin: TRIGGERED while stowed (the printer's convention), open when deployed. */
+    @Volatile var probeStowed = true
+    val otherFans = IntArray(4)
+    @Volatile var eepromWrites = 0
+    private var eeprom: Map<String, Any>? = null
+    private fun settingsSnapshot(): Map<String, Any> = mapOf("m206z" to m206z, "m851z" to m851z, "stepsE" to stepsE, "pidHotend" to pidHotend.copyOf(), "pidBed" to pidBed.copyOf(),
+        "accelPrint" to accelPrint, "accelTravel" to accelTravel, "levelingOn" to levelingOn, "linAdvK" to linAdvK)
+    @Suppress("UNCHECKED_CAST")
+    private fun applySettings(m: Map<String, Any>) {
+        m206z = m["m206z"] as Double; m851z = m["m851z"] as Double; stepsE = m["stepsE"] as Double; pidHotend = (m["pidHotend"] as DoubleArray).copyOf(); pidBed = (m["pidBed"] as DoubleArray).copyOf()
+        accelPrint = m["accelPrint"] as Double; accelTravel = m["accelTravel"] as Double; levelingOn = m["levelingOn"] as Boolean; linAdvK = m["linAdvK"] as Double
+    }
+    private fun factoryDefaults() = mapOf<String, Any>("m206z" to DEFAULTS["m206z"]!!, "m851z" to DEFAULTS["m851z"]!!, "stepsE" to DEFAULTS["stepsE"]!!,
+        "pidHotend" to doubleArrayOf(21.03, 1.38, 80.12), "pidBed" to doubleArrayOf(54.03, 0.77, 948.18), "accelPrint" to DEFAULTS["accelPrint"]!!, "accelTravel" to DEFAULTS["accelTravel"]!!,
+        "levelingOn" to true, "linAdvK" to 0.0)
     val commandLog: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
     /** Test hook: state snapshot taken just BEFORE executing any command starting with one of these prefixes. */
     @Volatile var snapshotPrefixes: Set<String> = emptySet()
@@ -108,6 +130,7 @@ class FakeMarlin {
         synchronized(this) {
             hotendTarget = 0.0; bedTarget = 0.0; homed = false; halted = false
             lastN = 0; relativeAll = false; relativeE = false; fan = 0; bootCount++; m85TimeoutS = 0.0; inactiveSimS = 0.0
+            applySettings(eeprom ?: factoryDefaults()); steppersOn = false; java.util.Arrays.fill(otherFans, 0)
         }
         Thread {
             Thread.sleep(300)
@@ -231,15 +254,29 @@ class FakeMarlin {
             "G28" -> {
                 val end = System.currentTimeMillis() + (3000 / timeScale).toLong()
                 while (System.currentTimeMillis() < end) { sleep(min(1000L, end - System.currentTimeMillis())); emit("echo:busy: processing") }
-                x = 0.0; y = 0.0; z = 0.0; homed = true
+                x = 0.0; y = 0.0; z = 0.0; homed = true; steppersOn = true
+                if (skr) levelingOn = true      // this firmware turns leveling ON after every G28
                 emit("X:0.00 Y:0.00 Z:0.00 E:${fmt(e)} Count X:0 Y:0 Z:0"); emit("ok")
             }
             "G90" -> { relativeAll = false; emit("ok") }
             "G91" -> { relativeAll = true; emit("ok") }
             "M82" -> { relativeE = false; emit("ok") }
             "M83" -> { relativeE = true; emit("ok") }
-            "M106" -> { fan = (param(words, 'S') ?: 255.0).toInt(); emit("ok") }
-            "M107" -> { fan = 0; emit("ok") }
+            "M106" -> { val v = (param(words, 'S') ?: 255.0).toInt(); val pi = (param(words, 'P') ?: 0.0).toInt(); if (pi == 0) fan = v else if (pi in otherFans.indices) otherFans[pi] = v; emit("ok") }
+            "M107" -> { val pi = (param(words, 'P') ?: 0.0).toInt(); if (pi == 0) fan = 0 else if (pi in otherFans.indices) otherFans[pi] = 0; emit("ok") }
+            "M17" -> { steppersOn = true; emit("ok") }
+            "M84", "M18" -> { steppersOn = false; emit("ok") }
+            "M206" -> { param(words, 'Z')?.let { m206z = it }; emit("ok") }
+            "M851" -> { param(words, 'Z')?.let { m851z = it }; emit("ok") }
+            "M92" -> { param(words, 'E')?.let { stepsE = it }; emit("ok") }
+            "M301" -> { pidHotend = doubleArrayOf(param(words, 'P') ?: pidHotend[0], param(words, 'I') ?: pidHotend[1], param(words, 'D') ?: pidHotend[2]); emit("ok") }
+            "M304" -> { pidBed = doubleArrayOf(param(words, 'P') ?: pidBed[0], param(words, 'I') ?: pidBed[1], param(words, 'D') ?: pidBed[2]); emit("ok") }
+            "M204" -> { param(words, 'S')?.let { accelPrint = it; accelTravel = it }; param(words, 'P')?.let { accelPrint = it }; param(words, 'T')?.let { accelTravel = it }; emit("ok") }
+            "M420" -> { param(words, 'S')?.let { levelingOn = it != 0.0 }; emit("ok") }
+            "M900" -> { param(words, 'K')?.let { linAdvK = it }; emit("ok") }
+            "M500" -> { eeprom = settingsSnapshot(); eepromWrites++; emit("echo:Settings Stored (123 bytes; crc 4567)"); emit("ok") }
+            "M501" -> { eeprom?.let { applySettings(it) }; emit("echo:Stored settings retrieved (123 bytes; crc 4567)"); emit("ok") }
+            "M502" -> { applySettings(factoryDefaults()); emit("echo:Hardcoded Default Settings Loaded"); emit("ok") }
             "G92" -> {
                 param(words, 'X')?.let { x = it }; param(words, 'Y')?.let { y = it }
                 param(words, 'Z')?.let { z = it }; param(words, 'E')?.let { e = it }
@@ -271,7 +308,11 @@ class FakeMarlin {
                 }
                 emit("ok")
             }
-            "M119" -> { emit("Reporting endstop status"); emit("x_min: ${if (x <= 0) "TRIGGERED" else "open"}"); emit("y_min: ${if (y <= 0) "TRIGGERED" else "open"}"); emit("z_min: ${if (z <= 0) "TRIGGERED" else "open"}"); emit("ok") }
+            "M119" -> {
+                emit("Reporting endstop status"); emit("x_min: ${if (x <= 0) "TRIGGERED" else "open"}"); emit("y_min: ${if (y <= 0) "TRIGGERED" else "open"}"); emit("z_min: ${if (z <= 0) "TRIGGERED" else "open"}")
+                if (skr) emit("z_probe: ${if (probeStowed) "TRIGGERED" else "open"}")
+                emit("ok")
+            }
             "M211" -> {
                 if (skr) { emit("echo:  M211 S1 ; ON"); emit("echo:  Min:  X0.00 Y0.00 Z-3.30   Max:  X235.00 Y235.00 Z246.70") }
                 else emit("Soft endstops: ON  Min: X0.00 Y0.00 Z0.00  Max: X220.00 Y220.00 Z250.00")
@@ -279,12 +320,18 @@ class FakeMarlin {
             }
             "M503" -> {
                 val l = mutableListOf("echo:  G21    ; Units in mm", "echo:  M149 C ; Units in Celsius", "echo:Steps per unit:", "echo:  M92 X80.00 Y80.00 Z400.00 E93.00")
-                if (skr) l += listOf("echo:Home offset:", "echo:  M206 X0.00 Y0.00 Z-3.30", "echo:; Auto Bed Leveling:", "echo:  M420 S1 Z0.00 ; Leveling ON") +
+                l[3] = "echo:  M92 X80.00 Y80.00 Z400.00 E${fmt(stepsE)}"
+                if (skr) l += listOf("echo:Maximum feedrates (units/s):", "echo:  M203 X500.00 Y500.00 Z10.00 E50.00", "echo:Maximum Acceleration (units/s2):", "echo:  M201 X500.00 Y500.00 Z100.00 E5000.00",
+                    "echo:Acceleration (units/s2): P<print_accel> R<retract_accel> T<travel_accel>", "echo:  M204 P${fmt(accelPrint)} R500.00 T${fmt(accelTravel)}",
+                    "echo:Advanced: B<min_segment_time_us> S<min_feedrate> T<min_travel_feedrate> J<junc_dev>", "echo:  M205 B20000.00 S0.00 T0.00 J0.01",
+                    "echo:Home offset:", "echo:  M206 X0.00 Y0.00 Z${fmt(m206z)}", "echo:; Auto Bed Leveling:", "echo:  M420 S${if (levelingOn) 1 else 0} Z0.00 ; Leveling ${if (levelingOn) "ON" else "OFF"}") +
                     (0..4).flatMap { j -> (0..4).map { i -> "echo:  G29 W I$i J$j Z${String.format(Locale.US, "%.5f", 0.01 * (i - j))}" } } +
-                    listOf("echo:Z probe offset:", "echo:  M851 X-44.00 Y-5.00 Z-1.71")
+                    listOf("echo:Z probe offset:", "echo:  M851 X-44.00 Y-5.00 Z${fmt(m851z)}",
+                        "echo:Hotend PID:", "echo:  M301 P${fmt(pidHotend[0])} I${fmt(pidHotend[1])} D${fmt(pidHotend[2])}", "echo:Bed PID:", "echo:  M304 P${fmt(pidBed[0])} I${fmt(pidBed[1])} D${fmt(pidBed[2])}",
+                        "echo:Stepper motor currents:", "echo:  M906 X580 Y580 Z580", "echo:Linear Advance:", "echo:  M900 K${fmt(linAdvK)}")
                 l.forEach(::emit); emit("ok")
             }
-            "M84", "M18", "M73", "M117", "M220", "M221", "M204", "M205", "M201", "M203", "M400", "M500", "M413", "G4", "G21" -> { if (code == "G4") sleep(((param(words, 'P') ?: 0.0) / timeScale).toLong()); emit("ok") }
+            "M73", "M117", "M220", "M221", "M205", "M201", "M203", "M400", "M413", "G4", "G21" -> { if (code == "G4") sleep(((param(words, 'P') ?: 0.0) / timeScale).toLong()); emit("ok") }
             else -> { emit("echo:Unknown command: \"$cmd\""); emit("ok") }
         }
     }
@@ -310,6 +357,7 @@ class FakeMarlin {
         const val AMBIENT = 24.0
         val REPORTS = setOf("M105", "M114", "M115", "M119", "M503")
         const val MIN_EXTRUDE_TEMP = 170.0
+        val DEFAULTS = mapOf("m206z" to -3.3, "m851z" to -1.71, "stepsE" to 93.0, "accelPrint" to 500.0, "accelTravel" to 500.0)
 
         /** The one simulated machine, shared by every fake connection (it outlives connections). */
         val shared: FakeMarlin by lazy { FakeMarlin() }
@@ -359,7 +407,9 @@ class FakePrinterConnection(private val marlin: FakeMarlin = FakeMarlin.shared) 
         "sim_x" to marlin.x, "sim_y" to marlin.y, "sim_z" to marlin.z, "sim_e" to marlin.e,
         "sim_fan" to marlin.fan, "sim_feedrate" to marlin.feedrate, "sim_relative_xyz" to marlin.relativeAll,
         "sim_relative_e" to marlin.relativeE, "sim_homed" to marlin.homed, "sim_hotend_target" to marlin.hotendTarget,
-        "sim_bed_target" to marlin.bedTarget)
+        "sim_bed_target" to marlin.bedTarget, "sim_m206z" to marlin.m206z, "sim_m851z" to marlin.m851z, "sim_steps_e" to marlin.stepsE,
+        "sim_leveling_on" to marlin.levelingOn, "sim_steppers_on" to marlin.steppersOn, "sim_eeprom_writes" to marlin.eepromWrites, "sim_accel_print" to marlin.accelPrint,
+        "sim_other_fans" to org.json.JSONArray(marlin.otherFans.toList()), "sim_lin_adv_k" to marlin.linAdvK)
 
     override fun allowsMotion() = true
 }

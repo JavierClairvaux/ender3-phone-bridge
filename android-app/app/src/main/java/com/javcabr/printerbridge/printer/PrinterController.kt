@@ -46,6 +46,9 @@ data class ControllerSettings(
     val idleTempPoll: Boolean = true,
     val idlePollMs: Long = 2000,
     val printTempPollMs: Long = 3000,
+    /** Marlin does not report its heater limits: the ceilings the heat tools enforce, set per hotend (Klipper uses printer.cfg max_temp instead). */
+    val nozzleMaxC: Double = 240.0,    // stock PTFE-lined hotend; an all-metal hotend needs a higher value
+    val bedMaxC: Double = 120.0,
     val idleShutdownS: Int = 300,      // M85 at print start: firmware heater cutoff if the host goes away
     val silenceMs: Long = 30_000,      // no bytes for this long while waiting for ok -> poke with M105
     val maxPokes: Int = 3,
@@ -58,6 +61,8 @@ interface ControllerEvents {
     fun onJobFinished(job: JSONObject)
     /** Fatal printer error or lost connection while no job was running. */
     fun onPrinterError(message: String)
+    /** An informational notice that is not an error (a planned Klipper restart finished or did not come back). [kind] names it for the notification log. */
+    fun onNotice(kind: String, message: String) {}
     fun onStateChanged() {}
 }
 
@@ -95,6 +100,10 @@ class PrinterController(
     @Volatile var bed: Double? = null; @Volatile var bedTarget: Double? = null
     @Volatile var tempsAt = 0L
     @Volatile var pos: DoubleArray? = null; @Volatile var posAt = 0L
+    /** Counts parsed position reports, so a caller can tell whether its M114 was answered (the old CH340 board sometimes answers only "ok"). */
+    @Volatile var posUpdates = 0L; private set
+    /** Marlin or Klipper side of the read-only machine state (settings, endstops, fans, leveling); null until a profile exists. */
+    @Volatile var machine: MachineBackend? = null; private set
     private val tempHistory = ArrayDeque<DoubleArray>()   // [t_ms, h, ht, b, bt]
 
     // job
@@ -177,13 +186,16 @@ class PrinterController(
 
     /** Current job state without building JSON (safe to call from connection callbacks). */
     val currentJobState: String? get() = job?.state?.wire
+    /** True while a job is queued, printing, pausing, paused or resuming: the machine belongs to the job. */
+    val jobActive: Boolean get() = job?.state?.active == true
 
     /** Replace the connection (closing the old one, never resetting anything) and open [c]. */
     fun connect(c: PrinterConnection): JSONObject = call("connect", 60_000) {
         if (job?.state?.active == true) throw BusyException("a job is active (${job?.state?.wire}); cancel it first")
         closeConn()
         connState = "connecting"; connError = null; halted = false; homed = false
-        firmware = null; machineType = null; board = null; profile = null   // a different board may be behind this connection
+        firmware = null; machineType = null; board = null; profile = null; machine = null   // a different board may be behind this connection
+        pos = null    // a (re)connect to Klipper starts a fresh klippy: nothing is homed and M114 means nothing until it is (a Marlin board keeps its state, M114 re-reads it)
         conn = c
         try {
             c.open()
@@ -214,10 +226,12 @@ class PrinterController(
             Log.i(TAG, "M115 reply (${reply.size} lines): ${reply.joinToString(" | ")}")
             say("firmware=$firmware machine=$machineType family=${board?.family} emergency_parser=${board?.emergencyParser}")
             profile = board?.let { buildProfile(it) }
+            machine = MachineBackend.forProfile(this)
             lastPoll = 0
             // A job that lost its link earlier may have left the board's M85 timer running
             // (reconnecting doesn't reset the board). Only sends anything if we armed it.
             disarmIdleKill("reconnect")
+            plannedRestartDone()
         } catch (e: Exception) {
             connState = "error"; connError = e.message
             try { c.close() } catch (_: Throwable) {}
@@ -409,7 +423,7 @@ class PrinterController(
         // kill() message), so it can't re-latch "halted" afterwards.
         var drained = 0
         while (c.readLine(150) != null && drained < 500) drained++
-        c.resetBoard(); halted = false; lineNo = 0; idleKillArmed = false; homed = false
+        c.resetBoard(); halted = false; lineNo = 0; idleKillArmed = false; homed = false; pos = null
         relativeXyz = false; relativeE = false; fanSpeed = 0
         JSONObject().put("ok", true).put("note", "board reboot requested; wait for the boot banner to go quiet before printing")
     } as JSONObject
@@ -429,12 +443,39 @@ class PrinterController(
 
     // ------------------------------------------------------------------ JSON views
 
-    fun statusJson(): JSONObject = JSONObject()
-        .put("connection", connectionJson())
-        .put("temps", tempsJson())
-        .put("position", posJson())
-        .put("job", job?.let { jobJson(it) } ?: JSONObject.NULL)
-        .put("server_time", System.currentTimeMillis())
+    /**
+     * [refresh] asks the firmware for the machine block first (Marlin: M119/M503 when idle and the cache is old; Klipper: klippy's objects,
+     * in-process); the default only shows the cache, so the many internal callers stay cheap and never block.
+     */
+    fun statusJson(refresh: Boolean = false): JSONObject {
+        val m = machine
+        if (refresh && m != null) try { m.refresh() } catch (e: Exception) { Log.w(TAG, "machine refresh: $e") }
+        return JSONObject()
+            .put("connection", connectionJson())
+            .put("temps", tempsJson())
+            .put("position", posJson())
+            .put("machine", m?.let { try { it.statusJson() } catch (e: Exception) { JSONObject().put("error", e.message) } } ?: JSONObject.NULL)
+            .put("job", job?.let { jobJson(it) } ?: JSONObject.NULL)
+            .put("server_time", System.currentTimeMillis())
+    }
+
+    /** Klipper: take the temperatures from klippy's own heater objects (in-process, no G-code), so they are fresh even when idle polling is off. A newer M105 reading wins. */
+    fun adoptKlipperTemps(heaters: JSONObject?) {
+        if (heaters == null || System.currentTimeMillis() - tempsAt < 1000) return
+        val ex = heaters.optJSONObject("extruder"); val bd = heaters.optJSONObject("heater_bed")
+        var any = false
+        if (ex != null && !ex.isNull("temperature")) { hotend = ex.getDouble("temperature"); if (!ex.isNull("target")) hotendTarget = ex.getDouble("target"); any = true }
+        if (bd != null && !bd.isNull("temperature")) { bed = bd.getDouble("temperature"); if (!bd.isNull("target")) bedTarget = bd.getDouble("target"); any = true }
+        if (any) tempsAt = System.currentTimeMillis()
+    }
+
+    /** M114, asked a second time when the first answer carried no position. Returns the position JSON. Read-only: allowed during a job. */
+    fun refreshPosition(): JSONObject {
+        val before = posUpdates
+        sendGcode("M114")
+        if (posUpdates == before) sendGcode("M114")
+        return posJson()
+    }
 
     fun connectionJson(): JSONObject {
         val o = JSONObject().put("state", connState).put("backend", conn?.kind ?: JSONObject.NULL)
@@ -455,8 +496,12 @@ class PrinterController(
     fun tempHistoryJson(): JSONArray = synchronized(tempHistory) { JSONArray(tempHistory.map { JSONArray(it.toList()) }) }
 
     fun posJson(): JSONObject {
-        val p = pos ?: return JSONObject().put("known", false)
-        return JSONObject().put("known", true).put("x", p[0]).put("y", p[1]).put("z", p[2]).put("e", p[3]).put("updated_at", posAt)
+        val p = pos ?: return JSONObject().put("known", false).put("homed", homed)
+        // Klipper answers M114 before anything is homed (all zeros): that is not a position. Marlin's flag is the plain "an M114 parsed".
+        val klipper = profile?.isKlipper == true
+        val known = !klipper || homed
+        return JSONObject().put("known", known).put("homed", homed).put("x", p[0]).put("y", p[1]).put("z", p[2]).put("e", p[3]).put("updated_at", posAt)
+            .also { if (!known) it.put("note", "klippy has not homed since it started: these numbers are not a machine position") }
     }
 
     fun recentLog(): JSONArray = synchronized(log) { JSONArray(log.toList()) }
@@ -779,6 +824,7 @@ class PrinterController(
         halted = true; homed = false
         val j = job
         if (wasHalted && (j == null || !j.state.active)) { say("(already halted) $msg"); return }
+        if ((j == null || !j.state.active) && msg.contains("Klipper state") && swallowPlannedRestart(msg)) return
         if (j != null && j.state.active) finish(j, JobState.ERROR, msg) else events.onPrinterError(msg)
     }
 
@@ -788,6 +834,7 @@ class PrinterController(
         closeConn()
         connState = "error"; connError = msg
         val j = job
+        if ((j == null || !j.state.active) && swallowPlannedRestart(msg)) return
         if (j != null && j.state.active) finish(j, JobState.ERROR, msg) else events.onPrinterError(msg)
     }
 
@@ -795,7 +842,7 @@ class PrinterController(
         val c = conn ?: return
         try { c.close() } catch (t: Throwable) { Log.w(TAG, "close: $t") }
         conn = null
-        profile = null   // capabilities belong to a live connection; tools then answer "not connected"
+        profile = null; machine = null   // capabilities belong to a live connection; tools then answer "not connected"
     }
 
     /** Caller-thread pre-check (the worker re-checks authoritatively before sending anything). */
@@ -844,6 +891,7 @@ class PrinterController(
             val body = "N$lineNo $cmd"
             "$body*${checksum(body)}".also { sent[lineNo] = it; sent.remove(lineNo - 64) }
         } else cmd
+        planRestartIfAny(cmd)
         c.writeLine(payload); linesSentTotal++
         noteTargets(cmd)
         noteModes(cmd)
@@ -894,14 +942,72 @@ class PrinterController(
             "M82" -> relativeE = false
             "M83" -> relativeE = true
             "G0", "G1" -> p('F')?.let { feedrate = it }
-            "M106" -> fanSpeed = (p('S') ?: 255.0).toInt()
+            "M106" -> if (p('P') == null || p('P') == 0.0) fanSpeed = (p('S') ?: 255.0).toInt()   // P1 and up are other fans: the part fan is unchanged
             "M107" -> fanSpeed = 0
         }
+    }
+
+    // ---- planned Klipper restarts: RESTART, FIRMWARE_RESTART and SAVE_CONFIG make klippy report "Disconnect" and the link drop on purpose.
+    // That is not a fault: no "Printer error" notice, one message when the link is back (or one when it did not come back).
+    private class PlannedRestart(val word: String, val at: Long, val pending: List<String>, val hotend: Double?, val bed: Double?,
+                                 val hotendTarget: Double?, val bedTarget: Double?, val wasHomed: Boolean) { @Volatile var seenAt = 0L }
+    @Volatile private var plannedRestart: PlannedRestart? = null
+
+    private fun planRestartIfAny(cmd: String) {
+        if (profile?.isKlipper != true) return
+        val w = RealPrinterConnection.commandWord(cmd)
+        if (w != "RESTART" && w != "FIRMWARE_RESTART" && w != "SAVE_CONFIG") return
+        val pending = if (w == "SAVE_CONFIG") try {
+            conn?.klipperStatus()?.optJSONArray("save_config_pending_items")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+        } catch (_: Exception) { emptyList() } else emptyList()
+        plannedRestart = PlannedRestart(w, System.currentTimeMillis(), pending, hotend, bed, hotendTarget, bedTarget, homed)
+    }
+
+    /** A Klipper "Disconnect" or a dropped link right after a restart this app asked for: note it, raise no error. */
+    private fun swallowPlannedRestart(msg: String): Boolean {
+        val p = plannedRestart ?: return false
+        if (System.currentTimeMillis() - p.at > 90_000) { plannedRestart = null; return false }
+        if (p.seenAt == 0L) {
+            p.seenAt = System.currentTimeMillis()
+            Thread({
+                try { Thread.sleep(RESTART_BACK_TIMEOUT_MS) } catch (_: InterruptedException) { return@Thread }
+                if (plannedRestart === p) {
+                    plannedRestart = null
+                    events.onNotice("klipper_restart_failed", "Klipper was restarted on purpose (${p.word}) but the printer has not come back after ${RESTART_BACK_TIMEOUT_MS / 1000} s " +
+                        "(${connError ?: "no connection"}). Check the phone: the USB permission dialog, the cable, and POST /api/connection.")
+                }
+            }, "restart-watch").apply { isDaemon = true }.start()
+        }
+        say("(planned ${p.word}) $msg")
+        return true
+    }
+
+    private fun plannedRestartDone() {
+        val p = plannedRestart ?: return
+        plannedRestart = null
+        if (System.currentTimeMillis() - p.at > 90_000) return
+        // the Disconnect line can be missed when the link is rebuilt quickly; a restart still happened, except for a SAVE_CONFIG with nothing pending
+        if (p.seenAt == 0L && p.word == "SAVE_CONFIG" && p.pending.isEmpty()) return
+        val secs = (System.currentTimeMillis() - p.at) / 1000
+        fun t(v: Double?) = v?.let { "%.0f".format(it) } ?: "?"
+        val what = when (p.word) {
+            "SAVE_CONFIG" -> "SAVE_CONFIG" + (if (p.pending.isNotEmpty()) ": wrote ${p.pending.joinToString(", ")} to printer.cfg (the old file was kept as a dated backup)" else "")
+            "FIRMWARE_RESTART" -> "FIRMWARE_RESTART (klippy and the board were re-initialised)"
+            else -> "RESTART (klippy was restarted, the board kept running)"
+        }
+        val heat = if ((p.hotendTarget ?: 0.0) > 0 || (p.bedTarget ?: 0.0) > 0)
+            "Heaters were on (nozzle ${t(p.hotend)} C of ${t(p.hotendTarget)}, bed ${t(p.bed)} C of ${t(p.bedTarget)}) and are off now." else "Heaters were off."
+        val state = profile?.klipperState ?: "unknown"
+        events.onNotice("klipper_restart", "Klipper restarted on purpose: $what. Back after $secs s, klippy state $state. $heat " +
+            (if (p.wasHomed) "The printer was homed and is not homed now: home before moving. " else "") +
+            "The saved bed mesh loads about 10 s after klippy is ready.")
     }
 
     /** Called after a G28 got its ok: a bare G28 (or one naming X, Y and Z) homes everything. */
     private fun noteHomed(cmd: String) {
         val w = cmd.substringBefore(';').trim().uppercase().split(Regex("\\s+"))
+        // Klipper forgets what is homed when the motors are switched off and everything when klippy restarts
+        if (profile?.isKlipper == true && w[0] in setOf("M84", "M18", "FIRMWARE_RESTART", "RESTART", "SAVE_CONFIG")) { homed = false; if (w[0] != "M84" && w[0] != "M18") pos = null }
         if (w[0] != "G28") return
         val axes = w.drop(1).map { it.take(1) }.toSet()
         if (axes.isEmpty() || axes.containsAll(setOf("X", "Y", "Z"))) homed = true
@@ -950,7 +1056,7 @@ class PrinterController(
                 }
             }
         }
-        posRe.find(l)?.let { m -> pos = DoubleArray(4) { m.groupValues[it + 1].toDouble() }; posAt = System.currentTimeMillis() }
+        posRe.find(l)?.let { m -> pos = DoubleArray(4) { m.groupValues[it + 1].toDouble() }; posAt = System.currentTimeMillis(); posUpdates++ }
     }
 
     private fun say(s: String) {
@@ -979,6 +1085,8 @@ class PrinterController(
         const val TAG = "PrinterBridge.ctl"
         /** Upper bound on M115 requests at connect (see connect()). */
         const val M115_ATTEMPTS = 3
+        /** How long a planned Klipper restart may take to come back before a "did not come back" notice goes out. */
+        const val RESTART_BACK_TIMEOUT_MS = 75_000L
         const val MIN_EXTRUDE_C = 170.0   // Marlin EXTRUDE_MINTEMP
     }
 }

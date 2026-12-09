@@ -40,6 +40,10 @@ object McpInstructions {
         sb.append("While a print is queued, printing or paused, home, motion and heater commands are refused. ")
         sb.append("Start with get_status. board_info lists the capabilities; a tool that the firmware cannot support returns {\"ok\": false, \"supported\": false, \"reason\", \"needs\"} (on Klipper also \"alternative\") instead of sending the command. ")
         sb.append("send_gcode runs raw G-code. start_print needs a file from list_files. ")
+        sb.append("Hands-on tools (same on both firmwares): set_temperature, cooldown, move, park, steppers, endstops, fan, get_settings, set_setting, save_settings, reset_settings, phone_status. ")
+        sb.append("get_status returns `machine` (homed, leveling, offsets, fans, endstops, probe) and `service.phone` in one call. move and park refuse until the printer is homed (position.known is false after any restart), lift to Z5 before XY moves, never go below Z0.1 without allow_low_z and clamp to the soft limits. ")
+        if (p?.isKlipper == true) sb.append("On Klipper: settings come from klippy's config (there is no M503); probe z_offset and PID change only by editing printer.cfg or PID_CALIBRATE/PROBE_CALIBRATE + SAVE_CONFIG (restarts klippy, confirm: true); set_setting changes are for this klippy session; gcode_offset_z has the opposite sign of Marlin's M206 Z; there is no M17 (steppers enable is unsupported) and M106 has no fan index; heater targets stay 10 C under the printer.cfg max_temp. ")
+        else if (p != null) sb.append("On Marlin: get_settings parses M503; set_setting writes RAM (M206, M851, M92, M301/M304, M204, M900) and save: true or save_settings stores it (M500); reset_settings (M502) needs confirm. ")
         sb.append("An operating guide resource (printer://operating-guide) is planned but not available yet.")
         return sb.toString()
     }

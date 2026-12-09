@@ -8,7 +8,16 @@ import org.json.JSONObject
 class McpTool(val name: String, val description: String, val schema: JSONObject, val run: (JSONObject) -> Any)
 
 /** What a tool group needs from the app. One instance is shared by all groups. */
-class ToolContext(val ctl: () -> PrinterController, val appInfo: () -> JSONObject)
+class ToolContext(
+    val ctl: () -> PrinterController,
+    val appInfo: () -> JSONObject,
+    /** The phone itself (battery, thermal, network ...): `service.phone` of `/api/status`. */
+    val phone: () -> JSONObject = { JSONObject() },
+    /** The service block of `/api/status` (includes `phone`); `get_status` returns it under `service`. */
+    val service: () -> JSONObject = { JSONObject() },
+    /** Close the printer link and open it again (a new klippy after SAVE_CONFIG); returns the connection JSON. */
+    val reconnect: () -> JSONObject = { throw IllegalStateException("reconnect is not available here") },
+)
 
 /**
  * A group of tools that lives in its own file (`CoreTools.kt`, `FoundationTools.kt`, ...). A new batch adds

@@ -176,8 +176,15 @@ class AppSettings(context: Context) {
         get() = prefs.getInt("fake_inject_resend_every", 0)
         set(v) = prefs.edit().putInt("fake_inject_resend_every", v).apply()
 
+    var nozzleMaxC: Double
+        get() = prefs.getFloat("nozzle_max_c", 240f).toDouble()
+        set(v) = prefs.edit().putFloat("nozzle_max_c", v.toFloat()).apply()
+    var bedMaxC: Double
+        get() = prefs.getFloat("bed_max_c", 120f).toDouble()
+        set(v) = prefs.edit().putFloat("bed_max_c", v.toFloat()).apply()
+
     fun controllerSettings() = ControllerSettings(
-        idleTempPoll = idleTempPoll, idleShutdownS = idleShutdownS, notifyOnCancel = notifyOnCancel, pause = pauseSettings())
+        nozzleMaxC = nozzleMaxC, bedMaxC = bedMaxC, idleTempPoll = idleTempPoll, idleShutdownS = idleShutdownS, notifyOnCancel = notifyOnCancel, pause = pauseSettings())
 
     fun telegramJson(): JSONObject = JSONObject()
         .put("enabled", telegramEnabled).put("configured", telegramToken.isNotEmpty() && telegramChatId.isNotEmpty())
@@ -203,6 +210,8 @@ class AppSettings(context: Context) {
         if (has("notify_on_cancel")) notifyOnCancel = o.getBoolean("notify_on_cancel")
         if (has("idle_temp_poll")) idleTempPoll = o.getBoolean("idle_temp_poll")
         if (has("idle_shutdown_s")) idleShutdownS = o.getInt("idle_shutdown_s")
+        if (has("nozzle_max_c")) nozzleMaxC = o.getDouble("nozzle_max_c").also { require(it in 100.0..500.0) { "nozzle_max_c must be 100..500" } }
+        if (has("bed_max_c")) bedMaxC = o.getDouble("bed_max_c").also { require(it in 40.0..200.0) { "bed_max_c must be 40..200" } }
         if (has("real_safety_lock")) realSafetyLock = o.getBoolean("real_safety_lock")
         if (has("real_settle_ms")) realSettleMs = o.getLong("real_settle_ms")
         if (has("fake_line_delay_ms")) fakeLineDelayMs = o.getLong("fake_line_delay_ms")

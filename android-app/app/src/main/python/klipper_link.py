@@ -110,6 +110,7 @@ class KlipperHost:
         self.mcu_tx_bytes = 0
         self.mcu_link_error = None
         self.log_tail = []
+        self._last_endstops = None
 
     # ---------------------------------------------------------------- lifecycle
     def start(self):
@@ -382,6 +383,50 @@ class KlipperHost:
         return json.dumps(box["r"], default=str)
 
 
+    # ---------------------------------------------------------------- runtime status (MCP batch 1)
+    def _on_reactor(self, fn, timeout_s, what):
+        """Run `fn(eventtime)` on klippy's reactor thread (a greenlet, so it may wait on a mutex) and return its result as
+        a dict, or {"error": ...}. klippy's objects are not thread safe; this is the only way the app may read them."""
+        p = self._printer
+        if p is None or not self.alive():
+            return {"error": "klippy is not running", "state": "stopped"}
+        box, done = {}, threading.Event()
+
+        def run(eventtime):
+            try:
+                box["r"] = fn(p, eventtime)
+            except BaseException as e:  # noqa
+                box["r"] = {"error": "%s: %s: %s" % (what, type(e).__name__, e)}
+            done.set()
+        try:
+            p.get_reactor().register_async_callback(run)
+        except Exception as e:  # noqa
+            return {"error": "reactor: %s" % e}
+        if not done.wait(timeout_s):
+            return {"error": "%s: klippy did not answer within %.0f s" % (what, timeout_s)}
+        return box["r"]
+
+    def status_json(self, timeout_s=3.0):
+        """Live state from klippy's own objects (no G-code): temperatures, toolhead position and homed axes, fans, probe,
+        bed mesh, stepper enables, gcode offsets and the settings that get_settings reports. Cheap; safe during a print."""
+        import json
+        r = self._on_reactor(_collect_status, timeout_s, "status")
+        last = self._last_endstops
+        if last is not None and "error" not in r:
+            r["endstops"] = last
+        return json.dumps(r, default=str)
+
+    def endstops_json(self, timeout_s=10.0):
+        """Query every endstop (what QUERY_ENDSTOPS/M119 do) and the probe, in-process. Waits for klippy's G-code mutex, so
+        it queues behind a running command (a G28) instead of interleaving with it."""
+        import json
+        r = self._on_reactor(_query_endstops, timeout_s, "endstops")
+        if "error" not in r:
+            r["at"] = int(time.time() * 1000)
+            self._last_endstops = r
+        return json.dumps(r, default=str)
+
+
 def _collect_profile(p, eventtime, bundled_version):
     """Runs on klippy's reactor thread. See KlipperHost.profile_json."""
     errors = []
@@ -480,6 +525,188 @@ def _collect_profile(p, eventtime, bundled_version):
     out["printer"] = {k: cfg.get("printer", {}).get(k) for k in ("kinematics", "max_velocity", "max_accel")} if cfg.get("printer") else None
     out["errors"] = errors
     return out
+
+
+def _num(v):
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _cfg_get(cfg, section, key):
+    """configfile settings keys are lower case; section names keep the case of the file."""
+    sec = cfg.get(section)
+    if sec is None:
+        for k in cfg:
+            if k.lower() == section.lower():
+                sec = cfg[k]
+                break
+    if not sec:
+        return None
+    if key in sec:
+        return sec[key]
+    for k in sec:
+        if k.lower() == key.lower():
+            return sec[k]
+    return None
+
+
+def _collect_status(p, eventtime):
+    """Runs on klippy's reactor thread. See KlipperHost.status_json. Every part is optional; a failure is listed under
+    "errors" instead of failing the report."""
+    errors = []
+
+    def part(name, fn, default=None):
+        try:
+            return fn()
+        except Exception as e:  # noqa
+            errors.append("%s: %s: %s" % (name, type(e).__name__, e))
+            return default
+
+    msg, category = p.get_state_message()
+    out = {"state": category, "state_message": msg}
+    cf = part("configfile", lambda: p.lookup_object("configfile").get_status(eventtime), {}) or {}
+    cfg = cf.get("settings") or {}
+    out["save_config_pending"] = bool(cf.get("save_config_pending"))
+    out["save_config_pending_items"] = part("pending", lambda: sorted(str(k) for k in (cf.get("save_config_pending_items") or {}).keys()), [])
+
+    def toolhead():
+        st = p.lookup_object("toolhead").get_status(eventtime)
+        pos = st.get("position")
+        return {"position": [_num(v) for v in list(pos)[:4]] if pos is not None else None,
+                "homed_axes": st.get("homed_axes") or "",
+                "max_velocity": _num(st.get("max_velocity")), "max_accel": _num(st.get("max_accel")),
+                "square_corner_velocity": _num(st.get("square_corner_velocity")),
+                "minimum_cruise_ratio": _num(st.get("minimum_cruise_ratio")),
+                "axis_minimum": [_num(v) for v in list(st.get("axis_minimum") or [])[:3]] or None,
+                "axis_maximum": [_num(v) for v in list(st.get("axis_maximum") or [])[:3]] or None}
+    out["toolhead"] = part("toolhead", toolhead, {})
+
+    def gcode_move():
+        st = p.lookup_object("gcode_move").get_status(eventtime)
+        return {"homing_origin": [_num(v) for v in list(st.get("homing_origin"))[:4]],
+                "absolute_coordinates": bool(st.get("absolute_coordinates")),
+                "absolute_extrude": bool(st.get("absolute_extrude")),
+                "speed_factor": _num(st.get("speed_factor")), "extrude_factor": _num(st.get("extrude_factor"))}
+    out["gcode_move"] = part("gcode_move", gcode_move, {})
+
+    heaters = {}
+    for name in ("extruder", "heater_bed"):
+        o = p.lookup_object(name, None)
+        if o is None:
+            continue
+        st = part(name, lambda o=o: o.get_status(eventtime), {}) or {}
+        heaters[name] = {"temperature": _num(st.get("temperature")), "target": _num(st.get("target")),
+                         "power": _num(st.get("power")), "can_extrude": st.get("can_extrude"),
+                         "min_temp": _num(_cfg_get(cfg, name, "min_temp")), "max_temp": _num(_cfg_get(cfg, name, "max_temp")),
+                         "pressure_advance": _num(st.get("pressure_advance")),
+                         "pressure_advance_smooth_time": _num(st.get("smooth_time"))}
+    out["heaters"] = heaters
+
+    def fans():
+        res = []
+        for name, obj in p.lookup_objects():
+            kind = name.split()[0]
+            if kind not in ("fan", "heater_fan", "controller_fan", "fan_generic", "temperature_fan"):
+                continue
+            st = obj.get_status(eventtime) if hasattr(obj, "get_status") else {}
+            speed = _num(st.get("speed"))
+            f = {"name": name.split(None, 1)[1] if " " in name else name, "section": name, "kind": kind,
+                 "speed": speed, "speed_255": int(round(speed * 255)) if speed is not None else None, "rpm": _num(st.get("rpm")),
+                 "automatic": kind in ("heater_fan", "controller_fan", "temperature_fan"),
+                 "gcode": {"fan": "M106 S<0-255> / M107", "fan_generic": "SET_FAN_SPEED FAN=<name> SPEED=<0-1>"}.get(kind)}
+            if kind == "heater_fan":
+                f["rule"] = "on while %s is above %s C" % (_cfg_get(cfg, name, "heater") or "extruder", _cfg_get(cfg, name, "heater_temp") or 50.0)
+                f["heater"] = _cfg_get(cfg, name, "heater") or "extruder"
+                f["heater_temp"] = _num(_cfg_get(cfg, name, "heater_temp")) if _cfg_get(cfg, name, "heater_temp") is not None else 50.0
+            elif kind == "controller_fan":
+                f["rule"] = "on while the motors or heaters are active, off %s s after they stop" % (_cfg_get(cfg, name, "idle_timeout") or 30)
+                f["idle_timeout_s"] = _num(_cfg_get(cfg, name, "idle_timeout"))
+            elif kind == "temperature_fan":
+                f["rule"] = "regulated to a target temperature"
+            res.append(f)
+        return res
+    out["fans"] = part("fans", fans, [])
+
+    def probe():
+        for name in ("bltouch", "probe"):
+            o = p.lookup_object(name, None)
+            if o is not None:
+                x, y, z = o.get_offsets()
+                return {"present": True, "type": name, "x_offset": _num(x), "y_offset": _num(y), "z_offset": _num(z)}
+        return {"present": False, "type": None}
+    out["probe"] = part("probe", probe, {"present": False, "type": None})
+
+    def mesh():
+        bm = p.lookup_object("bed_mesh", None)
+        if bm is None:
+            return {"present": False}
+        st = bm.get_status(eventtime)
+        mm = st.get("mesh_matrix") or [[]]
+        flat = [v for row in mm for v in row]
+        return {"present": True, "profile_name": st.get("profile_name") or None, "profiles": sorted((st.get("profiles") or {}).keys()),
+                "mesh_min": list(st.get("mesh_min") or []) or None, "mesh_max": list(st.get("mesh_max") or []) or None,
+                "grid": [len(mm[0]), len(mm)] if flat else None,
+                "z_min": min(flat) if flat else None, "z_max": max(flat) if flat else None}
+    out["bed_mesh"] = part("bed_mesh", mesh, {"present": False})
+
+    out["steppers_enabled"] = part("stepper_enable", lambda: dict(p.lookup_object("stepper_enable").get_status(eventtime)["steppers"]), {})
+
+    # ---- settings (what get_settings reports): steppers, velocity, PID, pressure advance, motor currents
+    def steppers():
+        res = {}
+        th = p.lookup_object("toolhead")
+        for st in th.get_kinematics().get_steppers():
+            name = st.get_name()
+            rd, spr = st.get_rotation_distance()
+            res[name] = {"rotation_distance": _num(rd), "microsteps": _num(_cfg_get(cfg, name, "microsteps")),
+                         "steps_per_mm": _num(spr / rd) if rd else None}
+        ex = p.lookup_object("extruder", None)
+        es = getattr(ex, "extruder_stepper", None)
+        if es is not None:
+            rd, spr = es.stepper.get_rotation_distance()
+            res["extruder"] = {"rotation_distance": _num(rd), "microsteps": _num(_cfg_get(cfg, "extruder", "microsteps")),
+                               "steps_per_mm": _num(spr / rd) if rd else None}
+        return res
+    pid = {}
+    for name in ("extruder", "heater_bed"):
+        if cfg.get(name):
+            pid[name] = {"control": _cfg_get(cfg, name, "control"), "kp": _num(_cfg_get(cfg, name, "pid_kp")),
+                         "ki": _num(_cfg_get(cfg, name, "pid_ki")), "kd": _num(_cfg_get(cfg, name, "pid_kd"))}
+    currents = {}
+    for sec in cfg:
+        if sec.lower().startswith("tmc") and _cfg_get(cfg, sec, "run_current") is not None:
+            currents[sec] = _num(_cfg_get(cfg, sec, "run_current"))
+    out["settings"] = {"steppers": part("steppers", steppers, {}), "pid": pid, "run_current": currents,
+                       "max_z_velocity": _num(_cfg_get(cfg, "printer", "max_z_velocity")),
+                       "max_z_accel": _num(_cfg_get(cfg, "printer", "max_z_accel")),
+                       "config_file": part("config_file", lambda: p.get_start_args().get("config_file"))}
+    out["errors"] = errors
+    return out
+
+
+def _query_endstops(p, eventtime):
+    """Runs on klippy's reactor thread: the same query QUERY_ENDSTOPS does, plus the probe's own state."""
+    qe = p.lookup_object("query_endstops")
+    gcode = p.lookup_object("gcode")
+    toolhead = p.lookup_object("toolhead")
+    res = {"endstops": {}, "z_probe": None, "z_probe_source": None}
+    with gcode.get_mutex():
+        print_time = toolhead.get_last_move_time()
+        last = [(name, mcu_endstop.query_endstop(print_time)) for mcu_endstop, name in qe.endstops]
+        qe.last_state = last
+        res["endstops"] = {name: ("TRIGGERED" if t else "open") for name, t in last}
+        probe = p.lookup_object("probe", None)
+        cb = getattr(getattr(probe, "cmd_helper", None), "query_endstop", None)
+        if cb is not None:
+            res["z_probe"] = "TRIGGERED" if cb(print_time) else "open"
+            res["z_probe_source"] = "probe.query_endstop"
+    res["raw"] = " ".join("%s:%s" % (k, v) for k, v in res["endstops"].items())
+    # klippy names an endstop after its stepper ("stepper_x"); report x, y, z as well
+    res["axes"] = {}
+    for k, v in res["endstops"].items():
+        a = k[len("stepper_"):] if k.startswith("stepper_") else k
+        if a in ("x", "y", "z"):
+            res["axes"][a] = v
+    return res
 
 
 def create(klippy_dir, config_path, log_path, io=None, cdc=None, sim_dict=None, sim_out=None, version=None):
