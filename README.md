@@ -14,6 +14,9 @@ It works with two kinds of firmware:
 The app detects the board: plug a printer in and it works out which firmware it is talking to (USB ids first, then the
 board's own `M115` reply).
 
+The phone does the whole print on its own. It has run long jobs end to end, up to a 352,009-line print that took
+4 h 23 min with zero resends, while the laptop was closed. Nothing else has to stay connected once a job starts.
+
 ```
  printer  <--USB-->  phone (Printer Bridge app)  <--Wi-Fi / tailnet-->  browser, curl, Claude Code, Telegram
 ```
@@ -70,6 +73,8 @@ Tested on a Redmi Note 9 Pro (LineageOS 22.2).
 
 Verified on real hardware:
 
+- **Long prints from the phone alone:** it streams the whole job over USB and finishes it with no other device
+  attached.
 - **Ender 3, Marlin 1.1.6.2:** full prints of 7,329, 147,423 and 352,009 lines (the longest 4 h 23 min) with zero
   resends; connect and reconnect without resetting the board; heating, homing and leveling moves; dashboard, REST and
   MCP over Wi-Fi; Telegram.
