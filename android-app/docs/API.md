@@ -61,6 +61,7 @@ Everything at once.
 ```
 
 - `job` is `null` before the first job. `position.known` is false until the printer has been homed on this connection.
+- `temps` readings belong to a live connection. While the link is down (or before the first poll) `hotend`, `bed` and both targets are `null`, `temps.stale` is `true`, and the readings from just before the link dropped are under `temps.last_known` (`hotend`, `hotend_target`, `bed`, `bed_target`, `at`). They are not shown as current because a board that lost its host cuts the heaters: the last target is not what the heater is doing now.
 - `connection.state`: `connected`, `connecting`, `error` or `disconnected` (before the first connect and after a disconnect) (with `error` text, for example `no supported printer board attached (looking for a CH340 ... or a CDC-ACM board ...)`). `connection.board` is read from the board's `M115` reply on connect: `firmware`, `version`, `family` (`marlin-1.1`, `marlin-2.x`, `marlin`, `unknown`), `machine_type`, `uuid`, the flags `emergency_parser`, `eeprom`, `autolevel`, `z_probe`, `thermal_protection`, `sd_card`, `kind` (`marlin`, `klipper`, `repetier`, `prusa`, `reprapfirmware`, `malyan`, `unknown`) with a `warning` when it is not Marlin, and the full `capabilities` map; it is `null` until connected. `connection.details.transport` is `cdc-acm` for a native-USB board. `halted: true` means Marlin killed itself and needs a power-cycle.
 - `remaining_source` is `slicer_m73` (from the slicer's `M73 R` lines), `linear_estimate` or `none`.
 - While paused, `job.pause` holds `stage`, `parked`, `park_skipped` (reason), `retracted_mm`, `nozzle_cooled`, `nozzle_standby_in_s`, `reheated` and the `saved` position, targets, fan and feedrate.
@@ -73,7 +74,9 @@ Everything at once.
 | `GET /api/history?limit=50` | `{"history": [job, ...]}`, newest first; each entry has the job fields above |
 | `GET /api/files` | `{"files": [{"name": "part.gcode", "bytes": 234663, "modified": 1790814747701}]}` |
 | `GET /api/log` | `{"log": ["<t_ms> <message>", ...]}`: recent connection and job events |
-| `GET /api/notifications` | `{"notifications": [{"kind": "job_done", "text": "...", "result": "sent", ...}]}` |
+| `GET /api/notifications` | `{"notifications": [{"kind": "job_done", "text": "...", "result": "sent", ...}]}`. `result` is `sent`, `pending`, `failed`, `skipped: ...` (Telegram off or not configured) or `silent: ...` (an event that deliberately sends no message, such as an idle disconnect) |
+| `GET /api/operations` | `{"active": [...], "recent": [...]}`: long operations (see [Operations](#operations)) |
+| `GET /api/operations/<job_id>` | One operation: `state`, `progress`, partial `output`, `result`, `error`, `reason` |
 | `GET /api/connection` | The `connection` object from status |
 | `GET /api/config` | Current settings (see [Config](#config)) |
 
@@ -115,7 +118,8 @@ All three return within about 1.5 s with the true state; poll `/api/status` for 
 |---|---|---|
 | `POST /api/home` | none | `G28`, then `M114`; returns `{"ok": true, "reply": [...], "position": {...}}` |
 | `POST /api/check_temps` | none | fresh `M105`; returns the temps object |
-| `POST /api/gcode` | `{"command": "M114"}` | sends one line; returns `{"command": "M114", "reply": ["X:0.00 ...", "ok"]}` |
+| `POST /api/gcode` | `{"command": "M114", "wait_s": 60}` | sends one line; returns `{"command": "M114", "reply": ["X:0.00 ...", "ok"]}`. A slow command answers **202** `{"command", "running": true, "operation": {...}}` instead (see [Operations](#operations)) |
+| `POST /api/operations/<job_id>/cancel` | none | same as the MCP `cancel_operation` |
 
 - While a job is active (state `queued`, `printing`, `pausing`, `paused` or `resuming`), `/api/home`, `/api/reset_board` and any motion or heater command through `/api/gcode` return 409 with an `error` starting `refused: a print job is <state>; ...`. Only `M105`, `M114`, `M115`, `M119` and `M503` are allowed then. The refusal is immediate even while the printer is busy with a heat wait or a park move, and nothing is sent to the printer. Paused counts as active: the head is parked and returns to the saved position on resume.
 - The dashboard disables its Home and Start buttons in those states (and while disconnected); the server check above is the real guard.
@@ -131,6 +135,17 @@ curl -X POST -H "$H" -H 'Content-Type: application/json' \
 
 - `action`: `connect` (default) or `disconnect`. `backend` is optional: `real`, `fake`, `sim-usb`, `sim-cdc` or `sim-klipper`; it switches backends (and saves the choice).
 - `POST /api/reset_board` with `{"confirm": true}` deliberately pulses DTR to reboot the printer board. It's the only code path that ever toggles DTR, and it has not been tested on real hardware.
+
+## Operations
+
+No HTTP request is held past about 100 s. A command that takes long runs on the service as an **operation** and the request returns its `job_id`:
+
+- `POST /api/gcode` (and MCP `send_gcode`) waits at most `wait_s` (default 60, at most 90). A command that finishes in that time answers as before. A command from the slow list (`G28`, `M109`, `M190`, `M400`, `G4`, `M116`; Marlin `G29`, `G30`, `G32`, `G33`, `G34`, `M303`, `M48`, `M600`; Klipper `BED_MESH_CALIBRATE`, `PID_CALIBRATE`, `PROBE_ACCURACY`, `PROBE_CALIBRATE`, `Z_TILT_ADJUST`, `QUAD_GANTRY_LEVEL`, `TEMPERATURE_WAIT` ...) is registered as an operation from its first moment; any other command that runs past `wait_s` is adopted while it runs. The answer is **202** with `"running": true` and the operation (it used to be a 409 after 120 s, with the board still working and every other call refused).
+- `GET /api/operations/<job_id>`: `state` (`running`, `done`, `failed`, `cancelled`), `progress`, `output` (the lines the firmware sent so far), `result` when it ended, `error` and `reason` when it did not succeed. The app keeps the last 30 and forgets them when it restarts.
+- **One exclusive operation at a time: an async G-code command** (the firmware is busy with it, so nothing else can reach the printer). While it runs it shows in `GET /api/status` as `operation`, and every other caller (REST and MCP) is refused with `409` / `ok: false, refused: true` and a message that names it and says what to do, instead of a bare 409. Reads (`GET`s, `check_temps`) still work from the cache. **Watchers** never block anything: `wait_for`, `schedule_notification` and **`hold_temperature`**. They show under `watches` (and as `operation` when no firmware command runs). A hold does not own the printer: moves, fans, probing and the rest keep working while it runs.
+- **A heater command from anyone else ends the hold** for that heater (`M104`, `M109`, `M140`, `M190`, `SET_HEATER_TEMPERATURE`, `TURN_OFF_HEATERS`, through `set_temperature`, `cooldown`, `send_gcode`, REST or the dashboard): the operation becomes `cancelled` with `result.superseded: true` and a reason that names the command, a `soak_superseded` Telegram message says so, and the heaters stay as that command left them. So a target can be turned up and down freely during a soak, and a second hold on the same heater takes over from the first. A print job starting also ends it. Only a target that vanishes without any such command (klippy's `[idle_timeout]`, a firmware reset, a person at the printer) is re-sent.
+- A firmware command cannot be interrupted from the host. `cancel_operation` on it marks the operation cancel-requested; it ends by itself, becomes `cancelled`, and any heater that is on is switched off. A heat hold stops at once and switches its heaters off. The emergency stop is `M112`.
+- An operation ends `failed` with the reason when the link drops, the printer halts or klippy restarts underneath it. A `SAVE_CONFIG` inside a list that the app asked for is a planned restart: the operation carries on, reconnects and reports `restarted`.
 
 ## Config
 
@@ -165,6 +180,14 @@ curl -X POST -H "$H" -H 'Content-Type: application/json' \
 | `allowed_cidrs` | `[]` | Extra allowed source ranges (list or comma string; numeric CIDRs only, 400 otherwise). With `restrict_to_tailnet` off, a non-empty list restricts to just these. A change that would block the requesting address returns 409 and changes nothing |
 | `godaddy_credentials` | (none) | **Secret, write-only.** `"KEY:SECRET"`; `""` deletes. Stored encrypted; reads only show `godaddy_credentials_set` |
 | `fake_line_delay_ms`, `fake_time_scale`, `fake_inject_resend_every` | `15`, `1`, `0` | Simulator tuning |
+| `notify_on_soak` | `true` | Telegram message when a `hold_temperature` soak ends or hits trouble (a call can mute it with `notify: false`) |
+| `notify_disconnect` | `active_only` | When the link to the printer drops: `active_only` (message only if a print, soak, wait, async command or a heater was running), `always`, `off`. See [Disconnect notices](#disconnect-notices) |
+| `disconnect_debounce_s` | `10` | An idle disconnect that returns within this is ignored |
+| `disconnect_idle_notice_s` | `1800` | An idle printer that stays disconnected this long gets one single notice |
+| `disconnect_followup_s` | `300` | While disconnected with something running: "still disconnected after N min" this often |
+| `phone_alerts` | `true` | Phone alerts while the printer is busy (see [Phone alerts](#phone-alerts)) |
+| `phone_alert_battery_pct` | `20` | Alert when the phone is below this and not charging |
+| `phone_alert_slow_ms` | `3000` | Alert when the smoothed temperature poll takes longer than this |
 
 ### Telegram
 
@@ -174,7 +197,21 @@ curl -X POST -H "$H" -H 'Content-Type: application/json' \
 curl -X POST -H "$H" $B/api/config/telegram/test
 ```
 
-`/api/config/telegram` accepts `telegram_token`, `telegram_chat_id`, `telegram_base_url`, `telegram_enabled` and `notify_on_cancel`, and returns the masked settings (`{"enabled": true, "configured": true, "token": "1234...abcd", "chat_id": "...", ...}`). `GET` returns the same. The test route sends a message and returns its delivery result. Notifications fire on print done and print error, once each.
+`/api/config/telegram` accepts `telegram_token`, `telegram_chat_id`, `telegram_base_url`, `telegram_enabled` and `notify_on_cancel`, and returns the masked settings (`{"enabled": true, "configured": true, "token": "1234...abcd", "chat_id": "...", ...}`). `GET` returns the same. The test route sends a message and returns its delivery result. Notifications fire on print done and print error, once each, plus the ones below.
+
+### Disconnect notices
+
+The old behaviour sent a "Printer error" on every dropped link, even for an idle printer. Now (`notify_disconnect`, default `active_only`):
+
+- **Something was running** (a print job, a `hold_temperature` soak, a `wait_for`, an async G-code command, or a heater target above 0): one message at once, `PRINTER LINK LOST while busy`, with what was running, the last temperatures and targets, how long ago the last data came, and what the firmware does with the heaters (below); then `still disconnected after N min` every `disconnect_followup_s`, and `Printer reconnected after X s`. An active print also gets its usual `PRINT ERROR` message.
+- **Idle**: no message. The event is in the app log and in `GET /api/notifications` with `result: "silent: ..."` (`kind: link_lost_idle`). One that comes back within `disconnect_debounce_s` is just a log line. One that stays down past `disconnect_idle_notice_s` sends a single `link_idle_long` message, then nothing more; `reconnected after` follows only if a message had been sent.
+- `always` also tells about an idle outage (after the debounce); `off` never messages.
+- A restart the app asked for (`RESTART`, `FIRMWARE_RESTART`, `SAVE_CONFIG` on Klipper) is not a disconnect: only its own `klipper_restart` message goes out. A fault the printer reports itself (halt, thermal runaway, Klipper shutdown) always notifies; it is not a lost link.
+- **The heater cut-off, stated honestly.** Marlin: only while a print job runs, the M85 inactivity timer the app armed (`M85 S<idle_shutdown_s>`): the message gives the seconds left, counted from the last non-`M105` command the app sent; with no job nothing is armed and it says so (the heaters stay at their last targets). Klipper: there is **no countdown**. klippy has to refresh each heater's output within its `max_duration` (3 s in the bundled klippy), so a board that stops hearing klippy switches the heaters off within about that time. klippy's own `[idle_timeout]` (default 600 s, then `TURN_OFF_HEATERS` and `M84`) is a different thing: it fires while klippy runs and nothing moves, and the message and `hold_temperature` report its state.
+
+### Phone alerts
+
+While the printer is busy (same definition as above), a Telegram message when: the phone's battery is below `phone_alert_battery_pct` and not charging (`phone_battery`); it is thermally throttled, status `moderate` or worse (`phone_thermal`); Wi-Fi or the VPN went from up to down (`phone_wifi`, `phone_vpn`, plus a `back after N s` message, which is the one certain to arrive); the temperature poll answers slower than `phone_alert_slow_ms` (`phone_slow`). Each alerts once per episode (not again within 10 min). `phone_alerts: false` turns them all off. An idle printer gets none.
 
 ## TLS
 
@@ -227,7 +264,7 @@ curl -X POST $B/mcp -H "$H" -H 'Content-Type: application/json' -H 'Accept: appl
 
 | Tool | Arguments | Same as |
 |---|---|---|
-| `get_status` | none | `GET /api/status` plus a `machine` block (homed, leveling, offsets, fans, endstops, probe: read from the firmware when idle, cached during a job) and `service` (with `phone`). `position.known` is false until homed and after any Klipper restart |
+| `get_status` | none | `GET /api/status` (with `operation` and `watches`) plus a `machine` block (homed, leveling, offsets, fans, endstops, probe: read from the firmware when idle, cached during a job) and `service` (with `phone`). `position.known` is false until homed and after any Klipper restart |
 | `list_files` | none | `GET /api/files` |
 | `start_print` | `file` (string, required) | `POST /api/print` |
 | `pause` | none | `POST /api/pause` |
@@ -236,7 +273,7 @@ curl -X POST $B/mcp -H "$H" -H 'Content-Type: application/json' -H 'Accept: appl
 | `home` | none | `POST /api/home`; `isError: true` with a `refused: ...` message in any active job state, including paused |
 | `check_temps` | none | `POST /api/check_temps` |
 | `list_print_history` | `limit` (integer, default 20) | `GET /api/history` |
-| `send_gcode` | `command` (string) or `commands` (list, up to 200), `wait_for_moves` (bool, default false), `stop_on_error` (bool, default true), `confirm` (bool, Klipper only) | `POST /api/gcode` for each line, same guard (during a print only `M105`, `M114`, `M115`, `M119`, `M503` and `M211` with no arguments). Result `{ok, data: {results: [{command, ok, reply, ...}], skipped: []}}`; a refused line has `ok: false, refused: true, sent: false`. Commands in `known_missing_commands`, and probe commands (`G29 G30 G31 G32 M401 M402`) on a board with `Cap:Z_PROBE:0`, are not sent and come back `supported: false`. **Klipper:** Marlin-only commands (`M500 M501 M502 M503 M211 M420 M421 G29 G30 M206 M851 M290 M900 M85 ...`) come back `supported: false` with `alternative` (the Klipper command, text only, never run); `!! ...` replies become `ok: false, error: "Error:..."`; the guard also lets `STATUS` and `GET_POSITION` through during a print; while klippy is not `ready` only reports and `FIRMWARE_RESTART`/`RESTART` are sent; `FIRMWARE_RESTART`, `RESTART`, `SAVE_CONFIG` and `M112` need `confirm: true` |
+| `send_gcode` | `command` (string) or `commands` (list, up to 200), `wait_for_moves` (bool, default false), `stop_on_error` (bool, default true), `confirm` (bool, Klipper only), `wait_s` (default 60, at most 90) | `POST /api/gcode` for each line, same guard (during a print only `M105`, `M114`, `M115`, `M119`, `M503` and `M211` with no arguments). Result `{ok, data: {results: [{command, ok, reply, ...}], skipped: []}}`; a refused line has `ok: false, refused: true, sent: false`. Commands in `known_missing_commands`, and probe commands (`G29 G30 G31 G32 M401 M402`) on a board with `Cap:Z_PROBE:0`, are not sent and come back `supported: false`. **Klipper:** Marlin-only commands (`M500 M501 M502 M503 M211 M420 M421 G29 G30 M206 M851 M290 M900 M85 ...`) come back `supported: false` with `alternative` (the Klipper command, text only, never run); `!! ...` replies become `ok: false, error: "Error:..."`; the guard also lets `STATUS` and `GET_POSITION` through during a print; while klippy is not `ready` only reports and `FIRMWARE_RESTART`/`RESTART` are sent; `FIRMWARE_RESTART`, `RESTART`, `SAVE_CONFIG` and `M112` need `confirm: true` |
 | `board_info` | none | The capability profile built at connect (also in `GET /api/status` under `connection.board`, plus `connection.profile`): firmware, build, `capabilities`, `probe_present`, `soft_limit_size` (M211 limits, not the physical bed), `limits`, `soft_endstops`, `z_max`, `leveling_on`, `mesh_type`, `mesh_grid`, `mesh_z_min`/`mesh_z_max` (stored bilinear mesh from M503), `settings` (`m206_z`, `m851_z` ...), `known_missing_commands`, matching `quirks`. `supported: false` when no printer is connected. **Klipper:** built from klippy itself and refreshed on every call, with `firmware: "klipper"`, `backend: "klipper"`, `host: "in-app"`, the same keys where they mean the same (`limits` = stepper position limits, `leveling_on` = a bed_mesh profile is loaded, `mesh_grid`, `settings.probe_*_offset`, `max_velocity`, `max_accel`) and a `klippy` block: `state` (`ready`/`startup`/`shutdown`/`error`), `state_message`, `mcu`, `probe` (type, offsets), `bed_mesh` (profiles, grid, bounds), `heaters` (min/max temp), `safe_z_home`, `homed_axes`; `capabilities` are synthesized (Z_PROBE, AUTOLEVEL ...) |
 | `server_info` | none | App `version_name`, `version_code`, `git_commit`, `git_dirty`, MCP `schema_version` and protocol versions, backend (connection kind), `firmware` (`marlin`/`klipper`), printer profile name; Klipper adds `klipper_version`, `host: "in-app"`, `klippy_state` |
 | `set_temperature` | `hotend`, `bed` (C, 0 = off), `wait` (bool) | `M104`/`M140`, with `wait` `M109`/`M190` (blocks the link, 120 s per heater, then `heating_continues: true`). Refuses a target above the maximum (Klipper: printer.cfg `max_temp` minus 10 C; Marlin: app settings `nozzle_max_c` / `bed_max_c`, set per hotend via `POST /api/config`, default 240 / 120 C), negative targets, a nozzle target above 50 C on Klipper when printer.cfg has no `[heater_fan]` for the extruder (or klippy did not report its fans), a print job, the safety lock, Klipper not ready |
@@ -250,6 +287,12 @@ curl -X POST $B/mcp -H "$H" -H 'Content-Type: application/json' -H 'Accept: appl
 | `set_setting` | `name`, `value` or `values` ({p,i,d}), `save` | `home_offset_z` (M206), `gcode_offset_z` (Klipper, opposite sign), `probe_offset_z` (M851), `e_steps` (M92), `extruder_rotation_distance`, `pid_hotend`/`pid_bed` (M301/M304), `max_accel`, `max_velocity`, `pressure_advance`. Range-checked; returns `previous`, `current`, `persistent`. A name the firmware cannot set is `supported:false` with the firmware's own way (Klipper probe `z_offset` and PID: printer.cfg or `PID_CALIBRATE`/`PROBE_CALIBRATE` + `SAVE_CONFIG`) |
 | `save_settings` | `confirm` | Marlin `M500`. Klipper `SAVE_CONFIG` (writes only queued calibration results, restarts klippy, reconnects, unhomes): needs `confirm: true`, does nothing when nothing is pending |
 | `reset_settings` | `confirm` | Marlin `M502` (needs `confirm`, warns that offsets, mesh, steps and PID return to defaults); Klipper `supported:false` (restore printer.cfg from its dated backup) |
+| `get_operation` | `job_id` (optional) | State of a long operation (`running`/`done`/`failed`/`cancelled`) with `progress`, partial `output`, `result`, `error`, `reason`; without `job_id` the running one, else the latest. Same as `GET /api/operations/<job_id>` |
+| `cancel_operation` | `job_id` | Heat hold: heaters off, `cancelled`. Wait or timer: stopped. A firmware command cannot be interrupted: cancel-requested, it ends by itself, becomes `cancelled` and heaters go off (the answer says so). Ended already: `already_ended: true` |
+| `hold_temperature` | `hotend`, `bed`, `minutes` (required, 0 to 1440), `notify` (default true), `heat_timeout_min` (default 10), `poll_s` (default 30) | Heats through the `set_temperature` checks (limits, Klipper hotend-fan refusal, job guard, safety lock), then a loop (that does not block other tools) polls the temperatures, **re-sends a target that dropped** (`M104`/`M140`), counts `minutes` only while at temperature, and sends Telegram messages when done (`Soak done: 15 min at bed 60 / nozzle 140 C, nozzle 140.0, bed 60.1, 0 target re-sends. Heaters are still on.`) and on trouble (re-send, heater not at target within `heat_timeout_min`, printer halted, link lost). Returns at once with `operation.job_id` and `heater_cutoff_if_host_lost` (firmware specific, see [Disconnect notices](#disconnect-notices)); on Klipper a warning when `[idle_timeout]` can cut a long hold. Heaters stay on after the soak |
+| `wait_for` | one of `temp_below` / `temp_above` (+ `which`: hotend or bed), `job_state` (printing, paused, done, cancelled, error, idle, finished, active), `seconds`; `timeout` (3600), `wait_s` (60), `notify` (true), `poll_s` (5) | Waits `wait_s`, then returns the running operation. A Telegram message when met or timed out; the timeout is `failed`. A watcher: never blocks other tools. Temperature waits fail when the link drops or the printer halts |
+| `notify` | `message` | Telegram message now; `ok: false` with the reason when Telegram is off or unconfigured |
+| `schedule_notification` | `message`, `minutes` (fractions allowed, up to 10080) | A timer operation that sends the message later; cancellable; lost when the app restarts |
 | `phone_status` | none | The phone: `battery` (level, charging, plugged, temperature, health), `thermal`, `power` (power save, Doze), `network` (transports, VPN, Wi-Fi RSSI), `storage`, `memory`, `screen`, `app` uptime; unknown values are `null`. Also `service.phone` in `get_status` and `GET /api/status` |
 
 **Result convention (new tools):** `{"ok": true, "data": {...}, "warnings": []}`; not possible on this firmware `{"ok": false, "supported": false, "reason": "...", "needs": "Cap:Z_PROBE"}`; on Klipper the unsupported result also carries `"alternative": "BED_MESH_CALIBRATE ..."` (text, the tool does not run it); refused or failed `{"ok": false, "error": "..."}`. The nine older tools keep their original shapes. Tools live one file per group in `app/src/main/java/com/javcabr/printerbridge/server/mcp/`, listed in `McpRegistry.kt`. The server `instructions` are built from the capability profile at each `initialize`, and `serverInfo` carries `schema_version`. Board and firmware build quirks are in `app/src/main/assets/quirks.json`.

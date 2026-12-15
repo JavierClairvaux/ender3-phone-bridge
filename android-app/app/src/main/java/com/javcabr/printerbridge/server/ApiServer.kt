@@ -3,7 +3,11 @@ package com.javcabr.printerbridge.server
 import android.content.Context
 import android.util.Log
 import com.javcabr.printerbridge.notify.TelegramNotifier
+import com.javcabr.printerbridge.printer.Bounded
 import com.javcabr.printerbridge.printer.BusyException
+import com.javcabr.printerbridge.printer.RealPrinterConnection
+import com.javcabr.printerbridge.printer.SlowCommands
+import com.javcabr.printerbridge.server.mcp.FoundationTools
 import com.javcabr.printerbridge.printer.PrinterController
 import com.javcabr.printerbridge.printer.SafetyLockException
 import com.javcabr.printerbridge.service.AppSettings
@@ -50,7 +54,8 @@ class ApiServer(private val context: Context, bindHost: String, port: Int, priva
             .put("git_commit", BuildConfig.GIT_COMMIT).put("git_dirty", BuildConfig.GIT_DIRTY)
             .put("application_id", BuildConfig.APPLICATION_ID).put("build_type", BuildConfig.BUILD_TYPE)
     }, phone = { host.serviceInfo().optJSONObject("phone") ?: JSONObject() }, service = { host.serviceInfo() },
-        reconnect = { host.disconnectPrinter(); host.connectBackend(null) })
+        reconnect = { host.disconnectPrinter(); host.connectBackend(null) },
+        notify = { kind, text -> host.telegram.notify(kind, text) }, setting = { key -> host.settings.notificationsJson().opt(key) })
 
     @Volatile private var filterCache: Pair<List<String>, SourceFilter>? = null
     private fun filter(): SourceFilter {
@@ -157,6 +162,13 @@ class ApiServer(private val context: Context, bindHost: String, port: Int, priva
                     else -> json(405, JSONObject().put("error", "use PUT to upload, DELETE to remove"))
                 }
             }
+            path == "/api/operations" && m == Method.GET -> json(200, JSONObject()
+                .put("active", org.json.JSONArray(ctl.operations.running().map { it.json(false) }))
+                .put("recent", org.json.JSONArray(ctl.operations.recent(10).map { it.json(false) })))
+            path.startsWith("/api/operations/") && m == Method.GET -> ctl.operations.get(path.removePrefix("/api/operations/"))
+                ?.let { json(200, it.json()) } ?: json(404, JSONObject().put("error", "no such operation"))
+            path.startsWith("/api/operations/") && path.endsWith("/cancel") && m == Method.POST ->
+                json(200, mcp.call("cancel_operation", JSONObject().put("job_id", path.removePrefix("/api/operations/").removeSuffix("/cancel"))) as JSONObject)
             m != Method.POST && path.startsWith("/api/") && path !in GET_OK -> json(405, JSONObject().put("error", "use POST"))
 
             path == "/api/print" -> json(200, ctl.startPrint(jbody(s).getString("file")))
@@ -165,7 +177,7 @@ class ApiServer(private val context: Context, bindHost: String, port: Int, priva
             path == "/api/cancel" -> json(200, ctl.cancel())
             path == "/api/home" -> json(200, ctl.home())
             path == "/api/check_temps" -> json(200, ctl.checkTemps())
-            path == "/api/gcode" -> json(200, ctl.sendGcode(jbody(s).getString("command")))
+            path == "/api/gcode" -> gcode(ctl, jbody(s))
             path == "/api/reset_board" -> {
                 require(jbody(s).optBoolean("confirm")) { "send {\"confirm\": true} to reboot the printer board" }
                 json(200, ctl.resetBoard())
@@ -182,7 +194,7 @@ class ApiServer(private val context: Context, bindHost: String, port: Int, priva
             path == "/api/config/telegram" && m == Method.GET -> json(200, host.settings.telegramJson())
             path == "/api/config/telegram" -> {
                 val b = jbody(s)
-                val allowed = setOf("telegram_token", "telegram_chat_id", "telegram_base_url", "telegram_enabled", "notify_on_cancel")
+                val allowed = setOf("telegram_token", "telegram_chat_id", "telegram_base_url", "telegram_enabled", "notify_on_cancel", "notify_on_soak", "notify_disconnect")
                 val bad = b.keys().asSequence().filter { it !in allowed }.toList()
                 require(bad.isEmpty()) { "unknown keys $bad; allowed: $allowed" }
                 host.settings.apply(b)
@@ -229,6 +241,22 @@ class ApiServer(private val context: Context, bindHost: String, port: Int, priva
         }
     }
 
+    /**
+     * POST /api/gcode. A slow command (homing, a heat wait, a mesh or PID run: see [SlowCommands]) or any command that outlives `wait_s` (default 60, at most 90) does not
+     * hold the request: it answers 202 with the running `operation` (poll GET /api/operations/<job_id>). Everything else answers as before.
+     */
+    private fun gcode(ctl: PrinterController, b: JSONObject): Response {
+        val cmd = b.getString("command")
+        val slow = SlowCommands.isSlow(RealPrinterConnection.commandWord(cmd))
+        val out = ctl.runBounded("gcode", "gcode ${cmd.trim().take(40)}", registerAtStart = slow, waitMs = FoundationTools.waitMs(b),
+            discard = { _, t -> t is BusyException || t is SafetyLockException || t is IllegalArgumentException }) { ctl.sendGcodeLong(cmd) }
+        return when (out) {
+            is Bounded.Finished -> { out.error?.let { throw it }; json(200, out.result ?: JSONObject()) }
+            is Bounded.Running -> json(202, JSONObject().put("command", cmd).put("running", true).put("operation", out.op.json())
+                .put("note", "still running in the firmware after ${FoundationTools.waitMs(b) / 1000} s; poll GET /api/operations/${out.op.id}. Other printer commands are refused until it ends."))
+        }
+    }
+
     private fun configJson(): JSONObject {
         val st = host.settings
         return JSONObject().put("backend", st.backend).put("http_port", st.httpPort).put("auto_connect", st.autoConnect)
@@ -236,7 +264,7 @@ class ApiServer(private val context: Context, bindHost: String, port: Int, priva
             .put("idle_temp_poll", st.idleTempPoll).put("idle_shutdown_s", st.idleShutdownS)
             .put("nozzle_max_c", st.nozzleMaxC).put("bed_max_c", st.bedMaxC)
             .put("fake_line_delay_ms", st.fakeLineDelayMs).put("fake_time_scale", st.fakeTimeScale)
-            .put("fake_inject_resend_every", st.fakeInjectResendEvery).put("telegram", st.telegramJson())
+            .put("fake_inject_resend_every", st.fakeInjectResendEvery).put("telegram", st.telegramJson()).put("notifications", st.notificationsJson())
             .put("api_token_set", st.apiToken.isNotEmpty())
             .put("pause", st.pauseJson())
             .put("tls", st.tlsJson())

@@ -580,6 +580,22 @@ def _collect_status(p, eventtime):
                 "axis_maximum": [_num(v) for v in list(st.get("axis_maximum") or [])[:3]] or None}
     out["toolhead"] = part("toolhead", toolhead, {})
 
+    def idle_timeout():
+        # [idle_timeout] (always loaded): after `timeout` s without movement it runs its gcode (default TURN_OFF_HEATERS + M84).
+        # idle_s is what klippy itself measures: how far the MCU clock is past the end of the queued moves.
+        st = p.lookup_object("idle_timeout").get_status(eventtime)
+        print_time, est_print_time, lookahead_empty = p.lookup_object("toolhead").check_busy(eventtime)
+        idle_s = max(0.0, est_print_time - print_time) if lookahead_empty else 0.0
+        return {"state": st.get("state"), "timeout_s": _num(st.get("idle_timeout")), "printing_time": _num(st.get("printing_time")),
+                "idle_s": _num(idle_s), "toolhead_busy": not lookahead_empty}
+    out["idle_timeout"] = part("idle_timeout", idle_timeout, None)
+
+    def heater_max_duration():
+        import sys
+        mod = sys.modules.get("extras.heaters") or sys.modules.get("heaters")
+        return _num(getattr(mod, "MAX_HEAT_TIME", None)) if mod is not None else None
+    out["heater_max_duration_s"] = part("heater_max_duration", heater_max_duration, None)
+
     def gcode_move():
         st = p.lookup_object("gcode_move").get_status(eventtime)
         return {"homing_origin": [_num(v) for v in list(st.get("homing_origin"))[:4]],

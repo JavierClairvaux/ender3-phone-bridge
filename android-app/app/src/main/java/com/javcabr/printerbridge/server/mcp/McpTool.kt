@@ -17,6 +17,10 @@ class ToolContext(
     val service: () -> JSONObject = { JSONObject() },
     /** Close the printer link and open it again (a new klippy after SAVE_CONFIG); returns the connection JSON. */
     val reconnect: () -> JSONObject = { throw IllegalStateException("reconnect is not available here") },
+    /** Send a Telegram message ([kind] names it in the notification log); returns "pending" or why it was skipped. */
+    val notify: (kind: String, text: String) -> String = { _, _ -> "skipped: notifications are not available here" },
+    /** An app setting about notifications by its REST key (`notify_on_soak`, ...), null when unknown. */
+    val setting: (String) -> Any? = { null },
 )
 
 /**

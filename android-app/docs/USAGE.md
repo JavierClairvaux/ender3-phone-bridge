@@ -56,6 +56,16 @@ Rules the server applies for you: heating, motion and settings changes are refus
 
 The laptop isn't involved once the job starts: it runs entirely on the phone. If the phone loses the printer or the app dies, the printer halts itself after 5 minutes of silence (the `M85` cutoff) with the heaters off.
 
+### Long commands, soaks and waits
+
+A slow command (homing, `M109`/`M190`, `M400`, `G29`, `M303`, Klipper `BED_MESH_CALIBRATE`, `PID_CALIBRATE` ...) no longer holds the request until it times out. `send_gcode` and `POST /api/gcode` return after `wait_s` (default 60 s) with an **operation** (`job_id`); `get_operation` shows its progress and the firmware's output, `get_status` shows it as `operation`. While a firmware command runs every other printer tool is refused with a message naming it (a hold, a wait or a timer never blocks anything). `cancel_operation` cannot interrupt a command the firmware is running: it ends by itself, then the heaters are switched off.
+
+* `hold_temperature` (hotend/bed, minutes): heats, soaks, re-sends a target that vanished by itself, and sends a Telegram message when done and when something goes wrong. The heaters stay on afterwards. It does not block the printer (move, probe, fan as usual); setting any heater target yourself ends the hold for that heater and is never overridden. Mute with `notify: false` or the setting `notify_on_soak`.
+* `wait_for` a temperature (`temp_below` / `temp_above`), a job state or a number of seconds; Telegram when it is met or times out. It never blocks other tools.
+* `notify` sends a message now; `schedule_notification` sends it later (the timer is lost if the app restarts).
+
+If the printer link drops, the app only messages you when something was running (a print, a soak, a wait, a long command, or a heater on); an idle printer stays silent (it is in the log and the dashboard) unless it stays down for 30 minutes. A running print or soak says what the printer will do on its own: Marlin shows the seconds left on the `M85` timer; **Klipper has no countdown** (the board cuts the heaters about 3 s after it loses klippy, and klippy's `[idle_timeout]` is separate). Settings: `notify_disconnect` (`active_only`, `always`, `off`). Phone alerts while the printer is busy (low battery and not charging, thermal throttling, Wi-Fi or VPN drop, slow responses): `phone_alerts`, `phone_alert_battery_pct`. See [API.md](API.md#operations).
+
 ## Pause and resume
 
 Pause is for deliberate use: swapping filament or inspecting a part. The head retracts, lifts and parks at the back-left (the bed comes toward you), the bed stays hot and the nozzle turns off after 5 minutes. Resume reheats, purges and returns to the exact spot, usually leaving a small blob or seam. If the printer wasn't homed on this connection, or the safety lock is on, the head doesn't move at all and the status says why. The exact sequence is in [DESIGN.md](DESIGN.md#pause-design) and the tunable `pause_*` settings are in the [config table](API.md#config).

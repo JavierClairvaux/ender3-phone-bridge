@@ -61,6 +61,44 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean("notify_on_cancel", false)
         set(v) = prefs.edit().putBoolean("notify_on_cancel", v).apply()
 
+    // notifications beyond print done/error (batch 2)
+    /** Telegram message when a `hold_temperature` soak ends or runs into trouble (a call can still mute it with notify: false). */
+    var notifyOnSoak: Boolean
+        get() = prefs.getBoolean("notify_on_soak", true)
+        set(v) = prefs.edit().putBoolean("notify_on_soak", v).apply()
+    /** active_only (default): message only when something was running; always; off. */
+    var notifyDisconnect: String
+        get() = prefs.getString("notify_disconnect", "active_only") ?: "active_only"
+        set(v) { require(v in NOTIFY_DISCONNECT_MODES) { "notify_disconnect must be one of $NOTIFY_DISCONNECT_MODES" }; prefs.edit().putString("notify_disconnect", v).apply() }
+    /** An idle disconnect that comes back within this many seconds is ignored (USB re-enumeration, a Wi-Fi blip). */
+    var disconnectDebounceS: Int
+        get() = prefs.getInt("disconnect_debounce_s", 10)
+        set(v) { require(v in 0..600) { "disconnect_debounce_s must be 0..600" }; prefs.edit().putInt("disconnect_debounce_s", v).apply() }
+    /** An idle printer that stays disconnected this long gets one single notice. */
+    var disconnectIdleNoticeS: Int
+        get() = prefs.getInt("disconnect_idle_notice_s", 1800)
+        set(v) { require(v in 1..86400) { "disconnect_idle_notice_s must be 1..86400" }; prefs.edit().putInt("disconnect_idle_notice_s", v).apply() }
+    /** While disconnected with something running: "still disconnected after N min" every this many seconds. */
+    var disconnectFollowupS: Int
+        get() = prefs.getInt("disconnect_followup_s", 300)
+        set(v) { require(v in 1..86400) { "disconnect_followup_s must be 1..86400" }; prefs.edit().putInt("disconnect_followup_s", v).apply() }
+    /** Phone alerts while the printer is busy (low battery, thermal throttling, Wi-Fi or VPN drop, slow responses). */
+    var phoneAlerts: Boolean
+        get() = prefs.getBoolean("phone_alerts", true)
+        set(v) = prefs.edit().putBoolean("phone_alerts", v).apply()
+    var phoneAlertBatteryPct: Int
+        get() = prefs.getInt("phone_alert_battery_pct", 20)
+        set(v) { require(v in 1..99) { "phone_alert_battery_pct must be 1..99" }; prefs.edit().putInt("phone_alert_battery_pct", v).apply() }
+    /** The idle/print temperature poll answering slower than this (smoothed) counts as degraded. */
+    var phoneAlertSlowMs: Int
+        get() = prefs.getInt("phone_alert_slow_ms", 3000)
+        set(v) { require(v in 200..120000) { "phone_alert_slow_ms must be 200..120000" }; prefs.edit().putInt("phone_alert_slow_ms", v).apply() }
+
+    fun notificationsJson(): JSONObject = JSONObject().put("notify_on_cancel", notifyOnCancel).put("notify_on_soak", notifyOnSoak)
+        .put("notify_disconnect", notifyDisconnect).put("disconnect_debounce_s", disconnectDebounceS)
+        .put("disconnect_idle_notice_s", disconnectIdleNoticeS).put("disconnect_followup_s", disconnectFollowupS)
+        .put("phone_alerts", phoneAlerts).put("phone_alert_battery_pct", phoneAlertBatteryPct).put("phone_alert_slow_ms", phoneAlertSlowMs)
+
     // pause / park (see PauseSettings)
     var pauseParkEnabled: Boolean
         get() = prefs.getBoolean("pause_park_enabled", true)
@@ -189,7 +227,7 @@ class AppSettings(context: Context) {
     fun telegramJson(): JSONObject = JSONObject()
         .put("enabled", telegramEnabled).put("configured", telegramToken.isNotEmpty() && telegramChatId.isNotEmpty())
         .put("token", mask(telegramToken)).put("chat_id", telegramChatId).put("base_url", telegramBaseUrl)
-        .put("notify_on_cancel", notifyOnCancel)
+        .put("notify_on_cancel", notifyOnCancel).put("notify_on_soak", notifyOnSoak).put("notify_disconnect", notifyDisconnect)
 
     /** Apply keys from a JSON object (REST body / config file). Returns the keys applied. */
     fun apply(o: JSONObject): List<String> {
@@ -208,6 +246,14 @@ class AppSettings(context: Context) {
         if (has("telegram_base_url")) telegramBaseUrl = o.getString("telegram_base_url")
         if (has("telegram_enabled")) telegramEnabled = o.getBoolean("telegram_enabled")
         if (has("notify_on_cancel")) notifyOnCancel = o.getBoolean("notify_on_cancel")
+        if (has("notify_on_soak")) notifyOnSoak = o.getBoolean("notify_on_soak")
+        if (has("notify_disconnect")) notifyDisconnect = o.getString("notify_disconnect")
+        if (has("disconnect_debounce_s")) disconnectDebounceS = o.getInt("disconnect_debounce_s")
+        if (has("disconnect_idle_notice_s")) disconnectIdleNoticeS = o.getInt("disconnect_idle_notice_s")
+        if (has("disconnect_followup_s")) disconnectFollowupS = o.getInt("disconnect_followup_s")
+        if (has("phone_alerts")) phoneAlerts = o.getBoolean("phone_alerts")
+        if (has("phone_alert_battery_pct")) phoneAlertBatteryPct = o.getInt("phone_alert_battery_pct")
+        if (has("phone_alert_slow_ms")) phoneAlertSlowMs = o.getInt("phone_alert_slow_ms")
         if (has("idle_temp_poll")) idleTempPoll = o.getBoolean("idle_temp_poll")
         if (has("idle_shutdown_s")) idleShutdownS = o.getInt("idle_shutdown_s")
         if (has("nozzle_max_c")) nozzleMaxC = o.getDouble("nozzle_max_c").also { require(it in 100.0..500.0) { "nozzle_max_c must be 100..500" } }
@@ -268,6 +314,7 @@ class AppSettings(context: Context) {
         const val K_BACKEND = "backend"
         const val K_API_TOKEN = "api_token"
         const val DEFAULT_TELEGRAM_BASE = "https://api.telegram.org"
+        val NOTIFY_DISCONNECT_MODES = listOf("active_only", "always", "off")
         val BACKENDS = listOf("fake", "real", "sim-usb", "sim-cdc", "sim-klipper", "sim-klipper-usb", "fake-klipper")
 
         fun mask(s: String) = if (s.isEmpty()) "" else if (s.length <= 8) "****" else s.take(4) + "..." + s.takeLast(4)

@@ -38,6 +38,9 @@ class FakeKlipper {
     /** FAKE_HOTEND_FAN PRESENT=0 removes the [heater_fan] for the extruder, to test the heating refusal. */
     @Volatile var hotendFanPresent = true
     @Volatile var saveConfigCount = 0
+    @Volatile var reportDelayMs = 0L
+    /** Wall clock of the last move or homing (0 = none since start): klippy's [idle_timeout] is Idle until then, Ready afterwards. */
+    @Volatile var lastMoveAt = 0L
     /** Every executed command, for sequence tests. */
     val commandLog = java.util.Collections.synchronizedList(ArrayList<String>())
     @Volatile private var sink: ((String) -> Unit)? = null
@@ -62,6 +65,10 @@ class FakeKlipper {
     fun firmwareRestart() { state = "ready"; stateMessage = "Printer is ready"; hotend = 24.0; bed = 24.0; hotendTarget = 0.0; bedTarget = 0.0; homed = false; x = 0.0; y = 0.0; z = 0.0; fan = 0; steppersOn = false; originX = 0.0; originY = 0.0; originZ = 0.0 }
 
     fun triggerError(kind: String) = when (kind) {
+        "drop_targets" -> { hotendTarget = 0.0; bedTarget = 0.0 }       // what [idle_timeout] or a person at the printer does: no fault
+        "slow_reports" -> { reportDelayMs = 700L }                      // temperature reports answer slowly (a degraded link)
+        "fast_reports" -> { reportDelayMs = 0L }
+        "klippy_restart" -> { firmwareRestart(); emit("// Klipper state: Disconnect"); emit("// Klipper state: Ready") }   // klippy restarted by something else
         "shutdown", "thermal_runaway", "mintemp" -> shutdown("Heater extruder not heating at expected rate")
         else -> shutdown("Lost communication with MCU 'mcu'")
     }
@@ -117,6 +124,9 @@ class FakeKlipper {
                     .put("heater_bed", JSONObject().put("control", "pid").put("kp", 54.027).put("ki", 0.77).put("kd", 948.182)))
                 .put("run_current", JSONObject().put("tmc2209 stepper_x", 0.58).put("tmc2209 stepper_y", 0.58).put("tmc2209 stepper_z", 0.58).put("tmc2209 extruder", 0.65)))
             .put("errors", JSONArray())
+            .put("idle_timeout", JSONObject().put("state", if (lastMoveAt == 0L) "Idle" else "Ready").put("timeout_s", 600.0).put("printing_time", 0.0)
+                .put("idle_s", if (lastMoveAt == 0L) 0.0 else (System.currentTimeMillis() - lastMoveAt) / 1000.0).put("toolhead_busy", false))
+            .put("heater_max_duration_s", 3.0)
             .also { o -> lastEndstops?.let { o.put("endstops", it) } }
     }
 
@@ -156,7 +166,7 @@ class FakeKlipper {
         fun kv(key: String) = words.drop(1).firstOrNull { it.uppercase().startsWith("$key=") }?.substringAfter('=')
         when (w) {
             "M115" -> emit("FIRMWARE_NAME:Klipper FIRMWARE_VERSION:$VERSION")
-            "M105" -> { emit(tempLine(true)); return }
+            "M105" -> { if (reportDelayMs > 0) Thread.sleep(reportDelayMs); emit(tempLine(true)); return }
             "M114" -> emit(String.format(Locale.US, "X:%.3f Y:%.3f Z:%.3f E:%.3f Count X:%d Y:%d Z:%d", x, y, z, e, (x * 80).toInt(), (y * 80).toInt(), (z * 400).toInt()))
             "STATUS" -> emit(if (state == "ready") "// Klipper state: Ready" else "// Klipper state: Shutdown")
             "GET_POSITION" -> {
@@ -164,18 +174,31 @@ class FakeKlipper {
                 emit(String.format(Locale.US, "// toolhead: X:%.6f Y:%.6f Z:%.6f E:0.000000", x, y, z))
             }
             "HELP" -> emit("// Available extended commands:")
-            "G28" -> { sleep(); x = 154.0; y = 115.0; z = 10.0; if (words.size == 1) { x = 0.0; y = 0.0 }; homed = true; steppersOn = true }
+            "G28" -> { sleep(); lastMoveAt = System.currentTimeMillis(); x = 154.0; y = 115.0; z = 10.0; if (words.size == 1) { x = 0.0; y = 0.0 }; homed = true; steppersOn = true }
             "G0", "G1" -> {
                 if (!homed) { emit("!! Must home axis first: ${fmt(x)} ${fmt(y)} ${fmt(z)} [${fmt(e)}]"); emit("ok"); return }
                 val nx = p('X')?.let { if (absolute) it else x + it } ?: x
                 val ny = p('Y')?.let { if (absolute) it else y + it } ?: y
                 val nz = p('Z')?.let { if (absolute) it else z + it } ?: z
                 if (nx < 0 || nx > 235 || ny < 0 || ny > 235 || nz < 0 || nz > 250) { emit("!! Move out of range: ${fmt(nx)} ${fmt(ny)} ${fmt(nz)} [${fmt(e)}]"); emit("ok"); return }
-                sleep(); x = nx; y = ny; z = nz
+                sleep(); lastMoveAt = System.currentTimeMillis(); x = nx; y = ny; z = nz
             }
             "G90" -> absolute = true
             "G91" -> absolute = false
-            "M82", "M83", "G92", "M220", "M221", "M400", "M117", "G4", "M73", "G21" -> {}
+            "FAKE_SLOW" -> pause(kv("MS")?.toDoubleOrNull() ?: 0.0)      // a command that is not on the known-slow list but outlives the call
+            "G4" -> pause(p('P') ?: 0.0)      // klippy's G4 only queues the dwell and M400 waits for it; the fake just blocks here
+            "BED_MESH_CALIBRATE" -> {
+                if (!homed) { emit("!! Must home axis first: ${fmt(x)} ${fmt(y)} ${fmt(z)} [${fmt(e)}]"); emit("ok"); return }
+                val ms = (kv("FAKE_MS")?.toDoubleOrNull() ?: 4000.0)
+                for (i in 1..4) { pause(ms / 4); emit("// probe at ${15 * i}.000,${15 * i}.000 is z=0.0${i}0000") }
+                meshLoaded = true
+            }
+            "PID_CALIBRATE" -> {
+                val ms = (kv("FAKE_MS")?.toDoubleOrNull() ?: 4000.0)
+                for (i in 1..4) { pause(ms / 4); emit("// sample:$i pwm:0.5 asymmetry:0.0 tolerance:n/a") }
+                savePending = true
+            }
+            "M82", "M83", "G92", "M220", "M221", "M400", "M117", "M73", "G21" -> {}
             "M204" -> { p('S')?.let { maxAccel = it } }
             "M106" -> { fan = ((p('S') ?: 255.0).coerceIn(0.0, 255.0)).toInt() }     // klippy ignores P
             "M107" -> { fan = 0 }
@@ -217,6 +240,8 @@ class FakeKlipper {
     private fun tempLine(ok: Boolean) = String.format(Locale.US, "%sB:%.1f /%.1f T0:%.1f /%.1f", if (ok) "ok " else "", bed, bedTarget, hotend, hotendTarget)
     private fun fmt(v: Double) = String.format(Locale.US, "%.3f", v)
     private fun sleep() { val d = FakeMarlin.shared.lineDelayMs; if (d > 0) Thread.sleep(d) }
+    /** Time passing in the firmware, scaled like the Marlin fake's (`time_scale`). */
+    private fun pause(ms: Double) { val t = (ms / maxOf(0.01, FakeMarlin.shared.timeScale)).toLong(); if (t > 0) Thread.sleep(t) }
 
     companion object {
         const val VERSION = "v0.12.0-fake-0-gabcdef"
@@ -232,13 +257,20 @@ class FakeKlipperConnection(private val k: FakeKlipper = FakeKlipper.shared) : P
     private val out = LinkedBlockingQueue<String>()
     @Volatile var linesWritten = 0L; private set
 
-    override fun open() { out.clear(); k.attach { out.put(it) }; isOpen = true }
+    @Volatile private var simulatedDisconnect = false
+    override fun open() { simulatedDisconnect = false; out.clear(); k.attach { out.put(it) }; isOpen = true }
     override fun close() { isOpen = false; k.detach() }
-    override fun writeLine(line: String) { if (!isOpen) throw java.io.IOException("not open"); linesWritten++; k.feed(line) }
+    override fun writeLine(line: String) {
+        if (simulatedDisconnect) throw java.io.IOException("USB device lost (simulated disconnect)")
+        if (!isOpen) throw java.io.IOException("not open"); linesWritten++; k.feed(line)
+    }
     override fun readLine(timeoutMs: Long): String? {
+        if (simulatedDisconnect) throw java.io.IOException("USB device lost (simulated disconnect)")
         val l = out.poll(timeoutMs, TimeUnit.MILLISECONDS) ?: return null
         return l
     }
+    /** The cable is pulled: every later read and write throws. */
+    fun simulateDisconnect() { simulatedDisconnect = true }
     override fun resetBoard() { throw java.io.IOException("a Klipper board is not reset by the host link: send FIRMWARE_RESTART or power-cycle the printer") }
     override fun allowsMotion() = true
     override fun klipperProfile(): JSONObject = k.profileJson()

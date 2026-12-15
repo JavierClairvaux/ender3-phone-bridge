@@ -43,6 +43,9 @@ object HeatMotionTools : ToolGroup {
     private fun flag(a: JSONObject, key: String, default: Boolean) = if (a.has(key) && !a.isNull(key)) a.optBoolean(key, default) else default
     private fun fmt(v: Double): String = String.format(Locale.US, "%.3f", v).trimEnd('0').trimEnd('.').ifEmpty { "0" }
 
+    /** What `hold_temperature` uses to heat and to re-send a dropped target: [setTemperature] with its limits, fan refusal and gates, as a shaped result. */
+    internal fun applyTargets(ctx: ToolContext, a: JSONObject): JSONObject = guarded { setTemperature(ctx, a) }
+
     override fun tools(ctx: ToolContext): List<McpTool> = listOf(
         McpTool("set_temperature",
             "Set the hotend and/or bed target (M104/M140; with `wait: true` M109/M190, which block the printer link until the temperature is reached, at most 120 s per heater: after that the call fails with `heating_continues: true` and the target stays set, poll check_temps). " +
@@ -119,6 +122,7 @@ object HeatMotionTools : ToolGroup {
         if (ctl.halted) throw fail(if (p.isKlipper) "the controller saw a Klipper fault: send FIRMWARE_RESTART with send_gcode (confirm: true), then reconnect through POST /api/connection" else "the printer is halted: power-cycle it and reconnect", true)
         if (!c.allowsMotion()) throw fail("real-printer safety lock is ON: heating, motion and settings changes are refused (only reports are sent); nothing was sent. Turn the lock off in the app's Settings for a hardware pass", true)
         if (ctl.jobActive) throw fail("refused: a print job is ${ctl.currentJobState}; heating, motion and settings changes would ruin it (use cancel first)", true)
+        ctl.operationRefusal("a heating, motion or settings change")?.let { throw Fail(McpResults.failed(it.message ?: "an operation is running").put("refused", true).put("operation", it.operation)) }
         if (p.isKlipper) {
             ctl.refreshKlipperProfile()
             if (p.klipperState != "ready") throw fail("klippy is not ready (state ${p.klipperState}: ${p.klipper?.optString("state_message")}): refused; send FIRMWARE_RESTART or RESTART with send_gcode (confirm: true) first", true)

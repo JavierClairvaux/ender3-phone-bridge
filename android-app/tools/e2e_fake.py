@@ -26,6 +26,7 @@ ap.add_argument("--telegram-log", required=True)
 ap.add_argument("--out", required=True, help="evidence path prefix")
 ap.add_argument("--file", default="short.gcode")
 ap.add_argument("--error-file", default="xyz_cube.gcode")
+ap.add_argument("--adb", default=None, help="emulator serial (e.g. emulator-5554): enables the phone alert checks (battery, thermal, Wi-Fi) of batch 2")
 args = ap.parse_args()
 
 results = []
@@ -273,6 +274,11 @@ async def main():
         check("reconnect_without_reboot", c == 200 and s["connection"]["state"] == "connected"
               and s["connection"]["details"]["sim_boot_count"] == boots_before,
               f"boot_count {boots_before} -> {s['connection']['details']['sim_boot_count']}")
+
+        # batch 2: an active print that loses its link gets the usual PRINT ERROR plus the link notice, and "reconnected after" when it is back
+        lost = wait(lambda: [m for m in tg_messages()[n_tg2:] if "PRINTER LINK LOST" in m["params"].get("text", "")], 20, "link lost tg")
+        check("telegram_link_lost_notice_for_active_print", "print job" in lost[0]["params"]["text"] and "M85" in lost[0]["params"]["text"], lost[0]["params"]["text"])
+        wait(lambda: [m for m in tg_messages()[n_tg2:] if "reconnected after" in m["params"].get("text", "")], 20, "reconnected tg")
 
         # ---------------- D: cancel over MCP turns heaters off ----------------
         n_tg3 = len(tg_messages())
@@ -642,6 +648,20 @@ async def main():
         rest("POST", "/api/sim/config", {"profile": "ender3"})
         rest("POST", "/api/connection", {"action": "connect"})
         wait(lambda: status()["connection"]["state"] == "connected", 30, "reconnect end")
+
+        # ---------------- batch 2: async operations, hold_temperature, wait_for, notices, disconnect rules, phone alerts ----------------
+        import types
+        import e2e_batch2
+
+        def reconnect():
+            rest("POST", "/api/connection", {"action": "disconnect"})
+            rest("POST", "/api/connection", {"action": "connect"})
+            wait(lambda: status()["connection"]["state"] == "connected", 30, "reconnect batch 2")
+
+        env = types.SimpleNamespace(mcp=mcp, tool=tool, rest=lambda m, p, b=None: rest(m, p, b), check=check, wait=wait, flavor="marlin",
+                                    reconnect=reconnect, job_file=args.error_file, adb=args.adb, telegram_configured=True)
+        rest("POST", "/api/sim/config", {"profile": "ender3", "time_scale": 20, "line_delay_ms": 5})
+        await e2e_batch2.run(env)
 
     with open(args.out + "_timeline.json", "w") as f:
         json.dump(timeline, f, indent=0)

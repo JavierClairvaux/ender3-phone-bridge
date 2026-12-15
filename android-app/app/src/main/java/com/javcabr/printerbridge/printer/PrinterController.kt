@@ -40,7 +40,7 @@ data class PauseSettings(
 )
 
 class PrinterHaltedException(msg: String) : IOException(msg)
-class BusyException(msg: String) : IllegalStateException(msg)
+open class BusyException(msg: String) : IllegalStateException(msg)
 
 data class ControllerSettings(
     val idleTempPoll: Boolean = true,
@@ -63,8 +63,20 @@ interface ControllerEvents {
     fun onPrinterError(message: String)
     /** An informational notice that is not an error (a planned Klipper restart finished or did not come back). [kind] names it for the notification log. */
     fun onNotice(kind: String, message: String) {}
+    /**
+     * The link to the printer was lost (USB unplugged, board powered off, klippy's own "Disconnect"), as opposed to a fault the printer reports itself.
+     * The default is the old behaviour: a "Printer error" notice. The service overrides it with the context-aware rule (silent when idle).
+     */
+    fun onLinkLost(loss: LinkLoss) = onPrinterError(loss.message)
+    /** The link came back (a connect succeeded). */
+    fun onLinkRestored() {}
     fun onStateChanged() {}
 }
+
+/** What was going on when the link dropped, captured before anything is cleaned up. */
+class LinkLoss(val message: String, val at: Long, val kind: String, val active: List<String>,
+               val hotend: Double?, val hotendTarget: Double?, val bed: Double?, val bedTarget: Double?,
+               val lastDataAgoS: Long?, val cutoff: JSONObject)
 
 /**
  * Owns the active [PrinterConnection] and all print-job state. Every
@@ -94,6 +106,16 @@ class PrinterController(
     /** Known boards and firmware builds; the service loads it from the `quirks.json` asset. */
     @Volatile var quirks: QuirkRegistry = QuirkRegistry.EMPTY
     @Volatile var halted = false; private set
+    /** Long operations (async G-code, heat holds, waits, timers): one exclusive at a time, shown in get_status as `operation`. */
+    val operations = OperationRegistry { events.onStateChanged() }
+    /** Every line the printer sends is also given to this (the output of a long command, for get_operation). */
+    @Volatile private var lineTap: ((String) -> Unit)? = null
+    /** elapsedRealtime of the last command other than M105 we wrote: Marlin's M85 inactivity timer counts from it. */
+    @Volatile private var lastCmdAt = 0L
+    /** Seconds the M85 timer was armed with, while it is. */
+    @Volatile private var idleKillSeconds = 0
+    /** Smoothed round trip of the idle/print M105 poll in ms (null until measured): the phone alert for slow responses reads it. */
+    @Volatile var pollRttMs: Double? = null; private set
 
     // temperatures / position
     @Volatile var hotend: Double? = null; @Volatile var hotendTarget: Double? = null
@@ -190,7 +212,12 @@ class PrinterController(
     val jobActive: Boolean get() = job?.state?.active == true
 
     /** Replace the connection (closing the old one, never resetting anything) and open [c]. */
-    fun connect(c: PrinterConnection): JSONObject = call("connect", 60_000) {
+    fun connect(c: PrinterConnection): JSONObject {
+        refuseIfOperation(false, "connect")
+        return connectTask(c)
+    }
+
+    private fun connectTask(c: PrinterConnection): JSONObject = call("connect", 60_000) {
         if (job?.state?.active == true) throw BusyException("a job is active (${job?.state?.wire}); cancel it first")
         closeConn()
         connState = "connecting"; connError = null; halted = false; homed = false
@@ -232,6 +259,7 @@ class PrinterController(
             // (reconnecting doesn't reset the board). Only sends anything if we armed it.
             disarmIdleKill("reconnect")
             plannedRestartDone()
+            events.onLinkRestored()
         } catch (e: Exception) {
             connState = "error"; connError = e.message
             try { c.close() } catch (_: Throwable) {}
@@ -276,7 +304,12 @@ class PrinterController(
         return p
     }
 
-    fun disconnect(): JSONObject = call("disconnect", 10_000) {
+    fun disconnect(): JSONObject {
+        refuseIfOperation(false, "disconnect")
+        return disconnectTask()
+    }
+
+    private fun disconnectTask(): JSONObject = call("disconnect", 10_000) {
         if (job?.state?.active == true) throw BusyException("a job is active (${job?.state?.wire}); cancel it first")
         disarmIdleKill("disconnect")
         closeConn(); connState = "disconnected"; connectionJson()
@@ -287,7 +320,12 @@ class PrinterController(
         tasks.put(Task("detached") { connectionLost(IOException(why)) })
     }
 
-    fun startPrint(fileName: String): JSONObject = call("start_print", 10_000) {
+    fun startPrint(fileName: String): JSONObject {
+        refuseIfOperation(false, "start_print")
+        return startPrintTask(fileName)
+    }
+
+    private fun startPrintTask(fileName: String): JSONObject = call("start_print", 10_000) {
         val c = conn
         if (c == null || !c.isOpen) throw IllegalStateException("printer not connected")
         if (halted) throw IllegalStateException("printer is halted (reset/power-cycle it first)")
@@ -368,6 +406,7 @@ class PrinterController(
     /** G28, then M114. Refused while a job is active. */
     fun home(): JSONObject {
         refuseIfJobActive()   // fast 409 even while the worker is busy inside a heat wait / park
+        refuseIfOperation(false, "home (G28)")
         return homeTask()
     }
 
@@ -381,19 +420,43 @@ class PrinterController(
     /** Fresh M105 if connected (else last known values). */
     fun checkTemps(): JSONObject {
         val c = conn
-        if (c != null && c.isOpen && !halted) {
+        if (c != null && c.isOpen && !halted && !operations.linkBlocked()) {
             try { call("check_temps", 10_000) { sendAndWait("M105", numbered = false) } } catch (e: Exception) { Log.w(TAG, "check_temps: $e") }
         }
         return tempsJson()
     }
 
     /** Send one ad-hoc command and return the reply lines. While a job is active, only M105/M114/M115/M119/M503. */
-    fun sendGcode(cmd: String): JSONObject {
+    fun sendGcode(cmd: String, timeoutMs: Long = 120_000): JSONObject {
         if (!readOnlyForBoard(cmd)) refuseIfJobActive(gcode = true)
-        return gcodeTask(cmd)
+        refuseIfOperation(readOnlyForBoard(cmd), cmd.trim().take(40))
+        noteHeaterCommand(cmd)
+        return gcodeTask(cmd, timeoutMs)
     }
 
-    private fun gcodeTask(cmd: String): JSONObject = call("gcode", 120_000) {
+    /**
+     * Counts every heater-target command that goes through [sendGcode] (the app's own tools, REST, the dashboard, a hold's re-sends). A heat hold reads these
+     * to tell a target someone set on purpose (it stops holding that heater) from one that just vanished (klippy's idle timeout, a firmware reset: it re-sends).
+     */
+    @Volatile var hotendCmdSeq = 0L
+    @Volatile var bedCmdSeq = 0L
+    @Volatile var lastHeaterCmd: String? = null
+    private fun noteHeaterCommand(cmd: String) {
+        val w = cmd.trim().uppercase()
+        val word = w.substringBefore(' ')
+        val klipperHeater = word == "SET_HEATER_TEMPERATURE"
+        val hot = word == "M104" || word == "M109" || word == "TURN_OFF_HEATERS" || (klipperHeater && w.contains("HEATER=EXTRUDER"))
+        val bed = word == "M140" || word == "M190" || word == "TURN_OFF_HEATERS" || (klipperHeater && w.contains("HEATER=HEATER_BED"))
+        if (!hot && !bed) return
+        lastHeaterCmd = cmd.trim().take(60)
+        if (hot) hotendCmdSeq++
+        if (bed) bedCmdSeq++
+    }
+
+    /** G-code with the wait limit of an operation (a long command: it is not given up on after 120 s). */
+    fun sendGcodeLong(cmd: String): JSONObject = sendGcode(cmd, LONG_COMMAND_MS)
+
+    private fun gcodeTask(cmd: String, timeoutMs: Long): JSONObject = call("gcode", timeoutMs) {
         val c = conn ?: throw IllegalStateException("printer not connected")
         if (!c.isOpen) throw IllegalStateException("printer not connected")
         val j = job
@@ -413,6 +476,7 @@ class PrinterController(
     /** Deliberate board reboot (DTR pulse on real hardware). Never called implicitly. */
     fun resetBoard(): JSONObject {
         refuseIfJobActive()
+        refuseIfOperation(false, "reset_board")
         return resetTask()
     }
 
@@ -449,13 +513,15 @@ class PrinterController(
      */
     fun statusJson(refresh: Boolean = false): JSONObject {
         val m = machine
-        if (refresh && m != null) try { m.refresh() } catch (e: Exception) { Log.w(TAG, "machine refresh: $e") }
+        if (refresh && m != null && !operations.linkBlocked()) try { m.refresh() } catch (e: Exception) { Log.w(TAG, "machine refresh: $e") }
         return JSONObject()
             .put("connection", connectionJson())
             .put("temps", tempsJson())
             .put("position", posJson())
             .put("machine", m?.let { try { it.statusJson() } catch (e: Exception) { JSONObject().put("error", e.message) } } ?: JSONObject.NULL)
             .put("job", job?.let { jobJson(it) } ?: JSONObject.NULL)
+            .put("operation", operations.activeExclusive()?.json(false) ?: operations.watches().firstOrNull()?.json(false) ?: JSONObject.NULL)
+            .put("watches", JSONArray(operations.watches().map { it.json(false) }))
             .put("server_time", System.currentTimeMillis())
     }
 
@@ -492,6 +558,7 @@ class PrinterController(
         .put("hotend", hotend ?: JSONObject.NULL).put("hotend_target", hotendTarget ?: JSONObject.NULL)
         .put("bed", bed ?: JSONObject.NULL).put("bed_target", bedTarget ?: JSONObject.NULL)
         .put("updated_at", if (tempsAt > 0) tempsAt else JSONObject.NULL)
+        .also { o -> if (conn?.isOpen != true) { o.put("stale", true); lastKnownTemps?.let { o.put("last_known", it) } } }
 
     fun tempHistoryJson(): JSONArray = synchronized(tempHistory) { JSONArray(tempHistory.map { JSONArray(it.toList()) }) }
 
@@ -606,7 +673,7 @@ class PrinterController(
         sendAndWait("M110 N0", numbered = false)
         if (settings.idleShutdownS > 0) {
             sendAndWait("M85 S${settings.idleShutdownS}", numbered = false)
-            idleKillArmed = true
+            idleKillArmed = true; idleKillSeconds = settings.idleShutdownS
         }
         j.startedAt = System.currentTimeMillis(); j.startMono = SystemClock.elapsedRealtime()
         j.state = JobState.PRINTING
@@ -759,7 +826,7 @@ class PrinterController(
                 p.feedrate?.let { step(j, "G1 F${fmtN(it)}") }
                 step(j, if (p.fan > 0) "M106 S${p.fan}" else "M107")
             }
-            if (settings.idleShutdownS > 0 && trySend("M85 S${settings.idleShutdownS}")) idleKillArmed = true
+            if (settings.idleShutdownS > 0 && trySend("M85 S${settings.idleShutdownS}")) { idleKillArmed = true; idleKillSeconds = settings.idleShutdownS }
         } catch (e: Abort) { return }
         synchronized(j) {
             if (j.state != JobState.RESUMING) return
@@ -824,18 +891,32 @@ class PrinterController(
         halted = true; homed = false
         val j = job
         if (wasHalted && (j == null || !j.state.active)) { say("(already halted) $msg"); return }
-        if ((j == null || !j.state.active) && msg.contains("Klipper state") && swallowPlannedRestart(msg)) return
-        if (j != null && j.state.active) finish(j, JobState.ERROR, msg) else events.onPrinterError(msg)
+        // klippy's "Disconnect" (the host side went away or restarted) is a lost link; a "Shutdown" or a Marlin kill() is a fault the printer reports itself
+        val disconnect = msg.startsWith("Klipper state: Disconnect")
+        val loss = if (disconnect) linkLoss(msg, "klippy_disconnect") else null
+        if ((j == null || !j.state.active) && msg.contains("Klipper state") && swallowPlannedRestart(msg)) {
+            operations.failRunning("klippy was restarted on purpose ($msg)", includeWatches = true)
+            return
+        }
+        operations.failRunning(if (disconnect) "klippy disconnected: $msg" else "the printer halted: $msg", includeWatches = true)
+        if (j != null && j.state.active) finish(j, JobState.ERROR, msg)
+        else if (loss != null) events.onLinkLost(loss) else events.onPrinterError(msg)
     }
 
     private fun connectionLost(e: IOException) {
         val msg = "connection lost: ${e.message}"
         say(msg)
+        val loss = linkLoss(msg, "usb")        // before closeConn(): the profile and machine are still there for the cut-off text
         closeConn()
         connState = "error"; connError = msg
         val j = job
-        if ((j == null || !j.state.active) && swallowPlannedRestart(msg)) return
-        if (j != null && j.state.active) finish(j, JobState.ERROR, msg) else events.onPrinterError(msg)
+        if ((j == null || !j.state.active) && swallowPlannedRestart(msg)) {
+            operations.failRunning("the link dropped for a planned klippy restart ($msg)", includeWatches = true)
+            return
+        }
+        operations.failRunning(msg, includeWatches = true)
+        // an active print gets its own "PRINT ERROR" notice from finish(); the link notice adds the cut-off countdown and the follow-ups
+        if (j != null && j.state.active) { finish(j, JobState.ERROR, msg); events.onLinkLost(loss) } else events.onLinkLost(loss)
     }
 
     private fun closeConn() {
@@ -843,7 +924,15 @@ class PrinterController(
         try { c.close() } catch (t: Throwable) { Log.w(TAG, "close: $t") }
         conn = null
         profile = null; machine = null   // capabilities belong to a live connection; tools then answer "not connected"
+        // Readings belong to a live connection too: while the link is down the heaters are whatever the board did, not what we last saw
+        // (an unplugged board cuts them), so status must not keep showing "bed 35 / target 35". The last values stay in `last_known`.
+        if (hotend != null || bed != null) lastKnownTemps = JSONObject().put("hotend", hotend ?: JSONObject.NULL).put("hotend_target", hotendTarget ?: JSONObject.NULL)
+            .put("bed", bed ?: JSONObject.NULL).put("bed_target", bedTarget ?: JSONObject.NULL).put("at", if (tempsAt > 0) tempsAt else JSONObject.NULL)
+        hotend = null; hotendTarget = null; bed = null; bedTarget = null; tempsAt = 0L
     }
+
+    /** The readings from just before the link dropped (null when the link never carried any). Shown under `temps.last_known` while the link is down. */
+    @Volatile var lastKnownTemps: JSONObject? = null
 
     /** Caller-thread pre-check (the worker re-checks authoritatively before sending anything). */
     private fun refuseIfJobActive(gcode: Boolean = false) {
@@ -852,6 +941,55 @@ class PrinterController(
         throw BusyException(if (gcode) "refused: a print job is ${j.state.wire}; only read-only commands " +
             "(${RealPrinterConnection.READ_ONLY.joinToString()}, M211 without arguments) are allowed until it is done or cancelled"
             else "refused: a print job is ${j.state.wire}; homing, motion and board reset are not allowed until it is done or cancelled")
+    }
+
+    /**
+     * An exclusive operation owns the printer: everyone but the operation itself is refused with a message that names it. While a heat hold
+     * runs, read-only reports still pass (it polls the same way); while a firmware command blocks the worker, even those would only queue.
+     */
+    private fun refuseIfOperation(readOnly: Boolean, what: String) {
+        val op = operations.activeExclusive() ?: return
+        if (operations.ownedByCaller(op)) return
+        if (readOnly && !op.blocksLink) return
+        throw OperationBusyException(operations.busyMessage(op, what), op.json(false))
+    }
+
+    /** Same refusal as a message, for the MCP tools that check before they start (null when nothing is running that would refuse [what]). */
+    fun operationRefusal(what: String, readOnly: Boolean = false): OperationBusyException? = try { refuseIfOperation(readOnly, what); null } catch (e: OperationBusyException) { e }
+
+    /**
+     * Runs [body] on its own thread, waiting at most [waitMs] (callers keep this under about 90 s so no HTTP request is held for long). The
+     * outcome is the result, or a running [Operation] to poll. [blocksLink]: the body drives the printer-io worker (a firmware command).
+     */
+    fun runBounded(kind: String, title: String, registerAtStart: Boolean, waitMs: Long,
+                   discard: (JSONObject?, Throwable?) -> Boolean = { _, _ -> false }, body: (OpToken) -> JSONObject): Bounded =
+        operations.runBounded(kind, title, registerAtStart, true, waitMs, discard,
+            onThreadStart = { t -> lineTap = { l -> t.addOutput(l) } }, onThreadEnd = { lineTap = null }, body = body)
+
+    /** What is going on that makes a lost link matter: a job, an operation (not a plain timer) or a heater that is on. Empty = idle. */
+    fun activity(): List<String> {
+        val l = ArrayList<String>()
+        job?.takeIf { it.state.active }?.let { j -> l += "print job ${j.file} (${j.state.wire}, ${Math.round(100.0 * j.done / maxOf(1, j.lines.size))}%)" }
+        for (o in operations.running()) if (o.kind != "timer") l += "${o.title} (operation ${o.id})"
+        val ht = hotendTarget ?: 0.0; val bt = bedTarget ?: 0.0
+        if (ht > 0 || bt > 0) l += "heater target above 0 (nozzle ${if (ht > 0) "%.0f".format(ht) else "off"}, bed ${if (bt > 0) "%.0f".format(bt) else "off"})"
+        return l
+    }
+
+    /** Marlin: seconds left on the M85 inactivity timer this app armed (it counts from the last command that was not M105), or null when none is armed. */
+    fun marlinIdleKillRemainingS(): Long? {
+        if (!idleKillArmed || idleKillSeconds <= 0) return null
+        return maxOf(0L, idleKillSeconds - (SystemClock.elapsedRealtime() - lastCmdAt) / 1000)
+    }
+    fun marlinIdleKillSeconds(): Int = idleKillSeconds
+
+    /** What happens to the heaters if the host goes away now (firmware specific, see [MachineBackend.hostLossCutoff]). */
+    fun heaterCutoffJson(): JSONObject = try { machine?.hostLossCutoff() } catch (e: Exception) { null }
+        ?: JSONObject().put("mechanism", "unknown").put("armed", JSONObject.NULL).put("note", "no printer profile: nothing is known about a heater cut-off")
+
+    private fun linkLoss(msg: String, kind: String): LinkLoss {
+        val ago = if (tempsAt > 0) (System.currentTimeMillis() - tempsAt) / 1000 else null
+        return LinkLoss(msg, System.currentTimeMillis(), kind, activity(), hotend, hotendTarget, bed, bedTarget, ago, heaterCutoffJson())
     }
 
     private fun requireIdleConnected() {
@@ -867,6 +1005,7 @@ class PrinterController(
         if (now - lastPoll < everyMs) return
         lastPoll = now
         sendAndWait("M105", numbered = false)
+        SystemClock.elapsedRealtime().let { took -> pollRttMs = pollRttMs?.let { 0.7 * it + 0.3 * (took - now) } ?: (took - now).toDouble() }
         pollCount++
         if (job?.state != JobState.PRINTING && pollCount % 5 == 0L) sendAndWait("M114", numbered = false)
     }
@@ -892,6 +1031,7 @@ class PrinterController(
             "$body*${checksum(body)}".also { sent[lineNo] = it; sent.remove(lineNo - 64) }
         } else cmd
         planRestartIfAny(cmd)
+        if (RealPrinterConnection.commandWord(cmd) != "M105") lastCmdAt = SystemClock.elapsedRealtime()
         c.writeLine(payload); linesSentTotal++
         noteTargets(cmd)
         noteModes(cmd)
@@ -918,6 +1058,7 @@ class PrinterController(
             if (l.contains("Unknown command")) RealPrinterConnection.commandWord(cmd).let { w -> if (w.isNotEmpty() && l.uppercase().contains("\"$w")) profile?.learnMissing(w) }
             handleLine(l)
             out.add(l)
+            lineTap?.invoke(l)
             val rs = Regex("^(?:Resend:|rs)\\s*N?(\\d+)").find(l)
             if (rs != null) {
                 val n = rs.groupValues[1].toLong()
@@ -1088,5 +1229,7 @@ class PrinterController(
         /** How long a planned Klipper restart may take to come back before a "did not come back" notice goes out. */
         const val RESTART_BACK_TIMEOUT_MS = 75_000L
         const val MIN_EXTRUDE_C = 170.0   // Marlin EXTRUDE_MINTEMP
+        /** Wait limit of a G-code command run as an operation: a slow command is not given up on after the usual 120 s. */
+        const val LONG_COMMAND_MS = 30 * 60_000L
     }
 }

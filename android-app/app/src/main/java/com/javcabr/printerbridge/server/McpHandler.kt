@@ -20,11 +20,16 @@ class McpHandler(
     private val phone: () -> JSONObject = { JSONObject() },
     private val service: () -> JSONObject = { JSONObject() },
     private val reconnect: () -> JSONObject = { throw IllegalStateException("reconnect is not available here") },
+    private val notify: (String, String) -> String = { _, _ -> "skipped: notifications are not available here" },
+    private val setting: (String) -> Any? = { null },
 ) {
 
     data class Reply(val status: Int, val body: String?)
 
-    private val registry = McpRegistry(ToolContext(ctl, appInfo, phone, service, reconnect))
+    /** Call a tool in-process (the REST routes that front a tool): null when there is no such tool. */
+    fun call(name: String, args: JSONObject): Any? = registry.find(name)?.run?.invoke(args)
+
+    private val registry = McpRegistry(ToolContext(ctl, appInfo, phone, service, reconnect, notify, setting))
 
     fun handle(body: String): Reply {
         val parsed = try { JSONObject(body) } catch (e: Exception) {

@@ -20,7 +20,8 @@ class McpRegistry(ctx: ToolContext) {
             CoreTools,
             FoundationTools,
             HeatMotionTools,
-            // batch 2: AsyncTools, ... (one file each)
+            AsyncTools,
+            // batch 3: ... (one file each)
         )
     }
 }

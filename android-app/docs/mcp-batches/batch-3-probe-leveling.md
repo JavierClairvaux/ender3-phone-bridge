@@ -21,6 +21,14 @@
 3. Return native and logical Z for every reading, so nobody mixes them.
 4. `mesh_verify` is the guard used later by `preflight_check` (batch 5).
 
+## Carried over from batch 2
+5. **Klipper hold keep-alive.** On Klipper, `hold_temperature` must re-send its targets (`M104` / `M140`, same values) every `idle_timeout / 4` (120 s at the default 600 s; read the live `idle_timeout` and use a shorter interval when it is shorter), as a silent keep-alive, so klippy's `[idle_timeout]` never fires during a soak. Why: klippy counts a heater command as toolhead activity (`heaters.set_temperature` calls `toolhead.register_lookahead_callback`, which resets the idle countdown; `M105` does not), so the old laptop soak that re-sent targets never hit the cut, while the batch 2 hold only re-sent after a drop. Seen on the real printer 2026-12-14: after 600 s without movement klippy switched both heaters off and ran `M84`, so **the steppers were off and the printer was un-homed** when the soak ended (`BED_MESH_CALIBRATE` refused with "Must home axis first"), and the hold sent one "target re-sent" message. Details:
+   * Count keep-alives separately in the result (`keepalives: N`); `resends` stays for real drops, and the "target re-sent" message only for those.
+   * Sent through `HeatMotionTools.applyTargets` like every hold send, and never while a firmware command blocks the link.
+   * No Telegram message per keep-alive; the "Soak done" message may say "N keep-alives".
+   * Test on fake-klipper with a short `SET_IDLE_TIMEOUT`: the heaters must never drop, `resends` must be 0.
+   * The Marlin hold needs nothing (no idle timeout; its `M85` is armed only for a print job).
+
 ## Real-printer smoke check
 Five-point on the levelled bed (spread under 0.3 mm); `probe_trigger_scan` at the centre reproduces
 `M851 Z-1.71`; `probe_point repeat 5` at the centre spreads under 0.02; `mesh_verify` passes on the saved mesh and

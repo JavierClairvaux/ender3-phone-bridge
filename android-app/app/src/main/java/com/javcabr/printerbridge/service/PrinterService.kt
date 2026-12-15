@@ -20,7 +20,9 @@ import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
+import com.javcabr.printerbridge.notify.LinkNotices
 import com.javcabr.printerbridge.notify.TelegramNotifier
+import com.javcabr.printerbridge.printer.LinkLoss
 import com.javcabr.printerbridge.printer.ControllerEvents
 import com.javcabr.printerbridge.printer.FakeKlipper
 import com.javcabr.printerbridge.printer.FakeKlipperConnection
@@ -73,6 +75,8 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
     override lateinit var controller: PrinterController
     override lateinit var settings: AppSettings
     override lateinit var telegram: TelegramNotifier
+    private lateinit var linkNotices: LinkNotices
+    private lateinit var phoneAlerts: PhoneAlerts
     // HTTP/HTTPS listeners; (re)configured only on the "net-config" thread (see reconfigureServers)
     lateinit var tls: TlsManager
     @Volatile private var httpServer: ApiServer? = null
@@ -121,6 +125,7 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
             // hot-reload HTTPS when the keystore file was replaced (ACME renewal, regeneration, adb push)
             if (::tls.isInitialized && settings.tlsEnabled && httpsServer != null && tls.certStamp() != httpsCertStamp)
                 reconfigureServers("certificate changed")
+            if (n % 5 == 0L && ::phoneAlerts.isInitialized) phoneAlerts.tick()
             if (n++ % 15 == 0L) heartbeat()
             handler.postDelayed(this, 2000)
         }
@@ -132,6 +137,7 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
         settings = AppSettings(this)
         settings.importConfigFile(getExternalFilesDir(null))
         telegram = TelegramNotifier(settings)
+        linkNotices = LinkNotices(settings, telegram)
         tls = TlsManager(this, settings, settings.secrets)
         usb = getSystemService(Context.USB_SERVICE) as UsbManager
         createChannel()
@@ -139,6 +145,7 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
         if (Build.VERSION.SDK_INT >= 29) startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         else startForeground(NOTIF_ID, n)
         controller = PrinterController(File(filesDir, "history.json"), File(filesDir, "gcode").apply { mkdirs() }, this, settings.controllerSettings())
+        phoneAlerts = PhoneAlerts(settings, telegram, controller, { PhoneStatus.collect(this, File(filesDir, "gcode")) })
         runCatching { controller.quirks = QuirkRegistry.parse(assets.open("quirks.json").bufferedReader().use { it.readText() }) }
             .onFailure { Log.w(TAG, "quirks.json: $it") }
         applyRuntimeSettings()
@@ -279,6 +286,7 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
         val c = controller.connection() ?: throw IllegalStateException("not connected")
         when {
             c is FakePrinterConnection && kind == "disconnect" -> c.simulateDisconnect()
+            c is FakeKlipperConnection && kind == "disconnect" -> c.simulateDisconnect()
             c.kind == "fake" || c.kind == "sim-usb" || c.kind == "sim-cdc" -> FakeMarlin.shared.triggerError(kind)
             c is FakeKlipperConnection -> FakeKlipper.shared.triggerError(kind)
             else -> throw IllegalStateException("simulated errors are only available on the fake / sim-usb / sim-cdc backends")
@@ -341,6 +349,14 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
         telegram.notify("printer_error", "[Printer Bridge] Printer error: $message")
         handler.post { updateNotification(force = true) }
     }
+
+    /** The link dropped: tell the person only as much as the situation deserves (see [LinkNotices]); the controller already wrote it to the log. */
+    override fun onLinkLost(loss: LinkLoss) {
+        linkNotices.onLost(loss)
+        handler.post { updateNotification(force = true) }
+    }
+
+    override fun onLinkRestored() { linkNotices.onRestored() }
 
     override fun onNotice(kind: String, message: String) {
         telegram.notify(kind, "[Printer Bridge] $message")

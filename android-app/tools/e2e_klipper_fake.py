@@ -23,6 +23,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--base", required=True)
 ap.add_argument("--token", required=True)
 ap.add_argument("--file", default="klong.gcode", help="a long G-code file in the app's folder (a job that stays active)")
+ap.add_argument("--adb", default=None, help="emulator serial (e.g. emulator-5554): enables the phone alert checks (battery, thermal, Wi-Fi) of batch 2")
 ap.add_argument("--backend", default="fake-klipper", help="fake-klipper (text fake) or sim-klipper (real klippy, fake MCU)")
 args = ap.parse_args()
 results = []
@@ -394,6 +395,15 @@ async def main():
         e, x = await tool("phone_status"); check("b1_klipper_phone_status_during_job", x["ok"] is True, x)
         rest("POST", "/api/cancel", {})
         wait(lambda: rest("GET", "/api/status")[1].get("job", {}).get("state") not in ("printing", "queued", "pausing", "paused", "cancelling"), 60, "job ended b1")
+
+        # ---- batch 2: async operations, hold_temperature, wait_for, notices, disconnect rules, phone alerts
+        import types
+        import e2e_batch2
+        connect(args.backend)
+        tg = rest("GET", "/api/config/telegram")[1]
+        env = types.SimpleNamespace(mcp=mcp, tool=tool, rest=rest, check=check, wait=wait, flavor=args.backend, reconnect=lambda: connect(args.backend),
+                                    job_file=args.file, adb=args.adb, telegram_configured=bool(tg.get("configured") and tg.get("enabled")))
+        await e2e_batch2.run(env)
 
         connect("fake")
     ok = sum(results)

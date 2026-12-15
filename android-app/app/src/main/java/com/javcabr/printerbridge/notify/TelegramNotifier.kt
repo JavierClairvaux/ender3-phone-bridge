@@ -20,14 +20,21 @@ class TelegramNotifier(private val settings: AppSettings) {
     private val exec = Executors.newSingleThreadExecutor { r -> Thread(r, "telegram").apply { isDaemon = true } }
     private val log = ArrayDeque<JSONObject>()
 
-    fun notify(kind: String, text: String) {
+    /** Queues a message; returns "pending" or why it was skipped ("skipped: disabled", "skipped: token/chat_id not configured"). */
+    fun notify(kind: String, text: String): String {
         val entry = JSONObject().put("kind", kind).put("text", text).put("queued_at", System.currentTimeMillis())
-        if (!settings.telegramEnabled) { record(entry.put("result", "skipped: disabled")); return }
+        if (!settings.telegramEnabled) { record(entry.put("result", "skipped: disabled")); return "skipped: disabled" }
         if (settings.telegramToken.isEmpty() || settings.telegramChatId.isEmpty()) {
-            record(entry.put("result", "skipped: token/chat_id not configured")); return
+            record(entry.put("result", "skipped: token/chat_id not configured")); return "skipped: token/chat_id not configured"
         }
         record(entry.put("result", "pending"))
         exec.execute { deliver(entry) }
+        return "pending"
+    }
+
+    /** Only the notification log (dashboard, /api/notifications): something happened that deliberately sends no message. */
+    fun logOnly(kind: String, text: String, why: String) {
+        record(JSONObject().put("kind", kind).put("text", text).put("queued_at", System.currentTimeMillis()).put("result", "silent: $why"))
     }
 
     /** Synchronous send for the "send test message" button/endpoint. */

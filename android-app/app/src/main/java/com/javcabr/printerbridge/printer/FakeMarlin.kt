@@ -43,6 +43,7 @@ import kotlin.random.Random
 class FakeMarlin {
     @Volatile var lineDelayMs = 15L
     @Volatile var timeScale = 1.0
+    @Volatile var reportDelayMs = 0L
     @Volatile var injectResendEvery = 0
     /**
      * Identity switch for M115: false = the Marlin 1.1.6.2 Ender 3 board (CH340), true = a Marlin 2.0.x
@@ -142,6 +143,9 @@ class FakeMarlin {
     }
 
     fun triggerError(kind: String) {
+        if (kind == "drop_targets") { synchronized(this) { hotendTarget = 0.0; bedTarget = 0.0 }; return }   // a person set both targets to 0: no fault
+        if (kind == "slow_reports") { reportDelayMs = 700L; return }       // temperature reports answer slowly (a degraded link)
+        if (kind == "fast_reports") { reportDelayMs = 0L; return }
         when (kind) {
             "mintemp" -> { emit("Error:MINTEMP triggered, system stopped! Heater_ID: 0"); emit("Error:Printer halted. kill() called!") }
             else -> { emit("Error:Thermal Runaway, system stopped! Heater_ID: 0"); emit("Error:Printer halted. kill() called!") }
@@ -258,6 +262,23 @@ class FakeMarlin {
                 if (skr) levelingOn = true      // this firmware turns leveling ON after every G28
                 emit("X:0.00 Y:0.00 Z:0.00 E:${fmt(e)} Count X:0 Y:0 Z:0"); emit("ok")
             }
+            "FAKE_SLOW" -> {      // not on the known-slow list, but outlives the call
+                val end = System.currentTimeMillis() + ((words.firstOrNull { it.uppercase().startsWith("MS=") }?.substring(3)?.toDoubleOrNull() ?: 0.0) / timeScale).toLong()
+                while (System.currentTimeMillis() < end) sleep(min(500L, end - System.currentTimeMillis()))
+                emit("ok")
+            }
+            "G29" -> {
+                val end = System.currentTimeMillis() + ((param(words, 'S') ?: 3000.0) / timeScale).toLong()
+                var n = 0
+                while (System.currentTimeMillis() < end) { sleep(min(500L, end - System.currentTimeMillis())); emit("echo:busy: processing"); if (n++ % 2 == 0) emit("Bilinear Leveling Grid: probing point ${n / 2 + 1}") }
+                levelingOn = true; emit("ok")
+            }
+            "M303" -> {
+                val end = System.currentTimeMillis() + ((param(words, 'S') ?: 3000.0) / timeScale).toLong()
+                var n = 0
+                while (System.currentTimeMillis() < end) { sleep(min(500L, end - System.currentTimeMillis())); emit("echo:busy: processing"); if (++n % 2 == 0) emit("bias: 95 d: 95 min: 195.00 max: 205.00") }
+                emit("Kp: 22.20 Ki: 1.08 Kd: 114.00"); emit("ok")
+            }
             "G90" -> { relativeAll = false; emit("ok") }
             "G91" -> { relativeAll = true; emit("ok") }
             "M82" -> { relativeE = false; emit("ok") }
@@ -289,7 +310,7 @@ class FakeMarlin {
             "M190" -> { bedTarget = param(words, 'S') ?: param(words, 'R') ?: bedTarget; waitFor { bed >= bedTarget - 0.5 || bedTarget <= 0 }; emit("ok") }
             "M85" -> { m85TimeoutS = param(words, 'S') ?: 0.0; inactiveSimS = 0.0; emit("ok") }
             "M110" -> { param(words, 'N')?.let { lastN = it.toLong() }; emit("ok") }
-            "M105" -> emit(tempLine(true))
+            "M105" -> { if (reportDelayMs > 0) sleep(reportDelayMs); emit(tempLine(true)) }
             "M114" -> { emit("X:${fmt(x)} Y:${fmt(y)} Z:${fmt(z)} E:${fmt(e)} Count X:${(x * 80).toLong()} Y:${(y * 80).toLong()} Z:${(z * 400).toLong()}"); emit("ok") }
             "M115" -> {
                 if (marlin2 || skr) {

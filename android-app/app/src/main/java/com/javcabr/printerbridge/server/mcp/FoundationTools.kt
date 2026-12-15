@@ -1,6 +1,9 @@
 package com.javcabr.printerbridge.server.mcp
 
+import com.javcabr.printerbridge.printer.Bounded
 import com.javcabr.printerbridge.printer.BusyException
+import com.javcabr.printerbridge.printer.OperationBusyException
+import com.javcabr.printerbridge.printer.SlowCommands
 import com.javcabr.printerbridge.printer.CapabilityProfile
 import com.javcabr.printerbridge.printer.KlipperCompat
 import com.javcabr.printerbridge.printer.RealPrinterConnection
@@ -30,6 +33,8 @@ object FoundationTools : ToolGroup {
                 "On a Klipper printer: Marlin-only commands (M500, M503, M211, M420, M421, G29, G30, M206, M851, M290, M900 ...) are not sent and come back supported:false with an `alternative` (text, never run); " +
                 "Klipper errors (`!! ...`) come back as ok:false with the message; while klippy is not `ready` (shutdown, error, startup) only reports (M105, M114, M115, STATUS, GET_POSITION) and FIRMWARE_RESTART/RESTART are sent; " +
                 "FIRMWARE_RESTART, RESTART, SAVE_CONFIG and M112 need `confirm: true` (SAVE_CONFIG and the restarts stop klippy, heaters go off). " +
+                "Slow commands do not hold the call: G28, M109/M190, M400, G4, G29, M303 and, on Klipper, BED_MESH_CALIBRATE, PID_CALIBRATE, PROBE_ACCURACY, Z_TILT_ADJUST, TEMPERATURE_WAIT ... (and anything else that runs past the wait) " +
+                "run as an operation: the call returns after `wait_s` (default 60, at most 90) with `data.running: true` and an `operation` (job_id); poll get_operation. While it runs every other printer tool is refused with a message that names it. A firmware command cannot be interrupted (cancel_operation then marks it cancelled once it returns). " +
                 "Prefer a dedicated tool when there is one: this does no clamping to soft limits or lifting before XY moves.",
             Schema.obj(
                 "command" to Schema.str("One G-code line, e.g. \"M105\""),
@@ -37,6 +42,7 @@ object FoundationTools : ToolGroup {
                 "wait_for_moves" to Schema.bool("Send M400 after G0/G1/G2/G3/G5 (default false)"),
                 "stop_on_error" to Schema.bool("Stop at the first refused or failed command (default true)"),
                 "confirm" to Schema.bool("Klipper: required for FIRMWARE_RESTART, RESTART, SAVE_CONFIG and M112 (they restart or stop klippy)"),
+                "wait_s" to Schema.num("How long to wait for the answer before the call returns a running operation instead (default 60, 0 to 90)"),
             )) { a -> sendGcode(ctx, a) },
         McpTool("board_info",
             "What this printer can do: firmware (marlin or klipper) with version, backend and host, soft limits and bed size, probe present, leveling/mesh state, " +
@@ -81,6 +87,15 @@ object FoundationTools : ToolGroup {
             .put("printer_profile", p?.let { it.boardKey ?: it.board.firmwareName } ?: JSONObject.NULL))
     }
 
+    /** How long a call waits for a command before it hands back the running operation. Under the HTTP limit of about 100 s. */
+    const val DEFAULT_WAIT_S = 60.0
+    const val MAX_WAIT_S = 90.0
+
+    internal fun waitMs(a: JSONObject, default: Double = DEFAULT_WAIT_S): Long {
+        val w = if (a.has("wait_s") && !a.isNull("wait_s")) a.optDouble("wait_s", default) else default
+        return (w.coerceIn(0.0, MAX_WAIT_S) * 1000).toLong()
+    }
+
     private fun sendGcode(ctx: ToolContext, a: JSONObject): JSONObject {
         val cmds = ArrayList<String>()
         a.optString("command").takeIf { it.isNotBlank() }?.let { cmds.add(it) }
@@ -92,25 +107,41 @@ object FoundationTools : ToolGroup {
         val waitMoves = a.optBoolean("wait_for_moves", false)
         val stopOnError = a.optBoolean("stop_on_error", true)
         val confirm = a.optBoolean("confirm", false)
+        val slowCmd = cmds.firstOrNull { SlowCommands.isSlow(RealPrinterConnection.commandWord(it)) }
+        val title = "send_gcode ${(slowCmd ?: cmds.first()).take(40)}" + if (cmds.size > 1) " (+${cmds.size - 1} more)" else ""
 
-        val results = JSONArray()
-        val skipped = JSONArray()
-        var stopped = false
-        for (raw in cmds) {
-            if (stopped) { skipped.put(raw); continue }
-            val r = one(ctx, raw.trim(), confirm, reconnectAfterRestart = true)
-            if (waitMoves && r.optBoolean("ok") && RealPrinterConnection.commandWord(raw) in QUEUED_MOVES) {
-                val w = one(ctx, "M400", false, reconnectAfterRestart = false)
-                r.put("moves_finished", w.optBoolean("ok"))
-                if (!w.optBoolean("ok")) r.put("ok", false).put("error", "M400 after the move failed: ${w.optString("error")}")
+        val outcome = try {
+            ctx.ctl().runBounded("gcode", title, registerAtStart = slowCmd != null, waitMs = waitMs(a),
+                discard = { r, t -> t != null || (r?.optJSONObject("data")?.optJSONArray("results")?.optJSONObject(0)?.let { it.optBoolean("refused") && !it.optBoolean("sent", true) } == true) }) { token ->
+                val results = JSONArray()
+                val skipped = JSONArray()
+                var stopped = false
+                for ((i, raw) in cmds.withIndex()) {
+                    if (stopped) { skipped.put(raw); continue }
+                    token.progress = JSONObject().put("commands_total", cmds.size).put("commands_done", i).put("current", raw.take(80)).put("results", JSONArray(results.toString()))
+                    val r = one(ctx, raw.trim(), confirm, reconnectAfterRestart = true)
+                    if (waitMoves && r.optBoolean("ok") && RealPrinterConnection.commandWord(raw) in QUEUED_MOVES) {
+                        val w = one(ctx, "M400", false, reconnectAfterRestart = false)
+                        r.put("moves_finished", w.optBoolean("ok"))
+                        if (!w.optBoolean("ok")) r.put("ok", false).put("error", "M400 after the move failed: ${w.optString("error")}")
+                    }
+                    results.put(r)
+                    if (!r.optBoolean("ok") && stopOnError) stopped = true
+                }
+                token.progress = JSONObject().put("commands_total", cmds.size).put("commands_done", results.length())
+                val allOk = (0 until results.length()).all { results.getJSONObject(it).optBoolean("ok") } && skipped.length() == 0
+                JSONObject().put("ok", allOk)
+                    .put("data", JSONObject().put("results", results).put("skipped", skipped))
+                    .put("warnings", JSONArray())
             }
-            results.put(r)
-            if (!r.optBoolean("ok") && stopOnError) stopped = true
+        } catch (e: OperationBusyException) {
+            return McpResults.failed(e.message ?: "an operation is running").put("refused", true).put("sent", false).put("operation", e.operation)
         }
-        val allOk = (0 until results.length()).all { results.getJSONObject(it).optBoolean("ok") } && skipped.length() == 0
-        return JSONObject().put("ok", allOk)
-            .put("data", JSONObject().put("results", results).put("skipped", skipped))
-            .put("warnings", JSONArray())
+        return when (outcome) {
+            is Bounded.Finished -> outcome.result ?: McpResults.failed(outcome.error?.message ?: "failed")
+            is Bounded.Running -> McpResults.ok(JSONObject().put("running", true).put("operation", outcome.op.json()),
+                listOf("still running after ${waitMs(a) / 1000} s: the command carries on in the firmware. Poll get_operation job_id=${outcome.op.id}; other printer tools are refused until it ends."))
+        }
     }
 
     /**

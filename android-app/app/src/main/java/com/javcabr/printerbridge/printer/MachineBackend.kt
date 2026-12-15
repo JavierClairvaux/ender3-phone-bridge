@@ -41,6 +41,13 @@ interface MachineBackend {
     /** True when the firmware itself reports that the axes are homed right now (Klipper); null when only the host's own bookkeeping exists. */
     fun homedAxes(): String?
 
+    /**
+     * What happens to the heaters if the host goes away (the answer to "how long until the firmware cuts the heaters?"). Never invented:
+     * `{mechanism, armed, note, ...}` with `remaining_s` only when the firmware really has a countdown that the app can compute.
+     * Marlin: the M85 inactivity timer, armed only while a print job runs. Klipper: no countdown; the MCU stops the heaters within seconds of losing klippy.
+     */
+    fun hostLossCutoff(): JSONObject
+
     companion object {
         fun forProfile(ctl: PrinterController): MachineBackend? = when (ctl.profile?.isKlipper) {
             null -> null
@@ -70,7 +77,7 @@ class MarlinMachine(private val ctl: PrinterController) : MachineBackend {
     }
 
     override fun refresh() {
-        if (ctl.jobActive || ctl.halted || ctl.connection()?.isOpen != true) return
+        if (ctl.jobActive || ctl.halted || ctl.connection()?.isOpen != true || ctl.operations.linkBlocked()) return
         val now = SystemClock.elapsedRealtime()
         try {
             if (now - endstopsAt > MachineBackend.ENDSTOP_MAX_AGE_MS) endstops()
@@ -120,6 +127,15 @@ class MarlinMachine(private val ctl: PrinterController) : MachineBackend {
     override fun heaterLimits(): JSONObject = JSONObject().put("nozzle_max", ctl.settings.nozzleMaxC).put("bed_max", ctl.settings.bedMaxC)
         .put("source", "app settings nozzle_max_c / bed_max_c (Marlin does not report its limits over G-code; set them for your hotend: the default 240 C is a stock PTFE-lined hotend)")
     override fun homedAxes(): String? = null
+
+    override fun hostLossCutoff(): JSONObject {
+        val total = ctl.marlinIdleKillSeconds()
+        val left = ctl.marlinIdleKillRemainingS()
+        if (left == null) return JSONObject().put("mechanism", "none").put("armed", false)
+            .put("note", "no host-loss cut-off is armed (the app arms M85 only while a print job runs): the heaters stay at their last targets until a person, the firmware's thermal protection or a MINTEMP/MAXTEMP stop ends them")
+        return JSONObject().put("mechanism", "M85").put("armed", true).put("timeout_s", total).put("remaining_s", left)
+            .put("note", "Marlin's M85 inactivity timer, counted here from the last command this app sent that was not M105 (polls do not reset it on this firmware); when it runs out the board kill()s and the heaters go off")
+    }
 
     override fun statusJson(): JSONObject {
         val s = settingsCache
@@ -304,6 +320,28 @@ class KlipperMachine(private val ctl: PrinterController) : MachineBackend {
     }
 
     override fun homedAxes(): String? = (status ?: run { refresh(); status })?.optJSONObject("toolhead")?.optString("homed_axes")
+
+    override fun hostLossCutoff(): JSONObject {
+        // fresh when klippy answers quickly, else the cached block: this runs while a link is being lost
+        val s = try { conn()?.klipperStatus()?.takeIf { !it.has("error") } } catch (_: Exception) { null } ?: status
+        val heatersOn = ((ctl.hotendTarget ?: 0.0) > 0.0) || ((ctl.bedTarget ?: 0.0) > 0.0)
+        val maxHeat = s?.opt0("heater_max_duration_s")
+        val o = JSONObject().put("mechanism", "mcu_heater_max_duration").put("armed", heatersOn)
+            .put("max_duration_s", nul(maxHeat))
+            .put("note", "no countdown: klippy has to refresh every heater output within ${maxHeat?.let { "%.0f".format((it as Number).toDouble()) } ?: "a few"} s (the heater's max_duration in the MCU); if the MCU stops hearing from klippy it shuts down and the heaters go off within about that time")
+        val it = s?.optJSONObject("idle_timeout")
+        if (it != null) {
+            val state = it.optString("state"); val timeout = it.opt0("timeout_s") as? Number; val idle = it.opt0("idle_s") as? Number
+            val remaining = if (state == "Ready" && timeout != null && idle != null) maxOf(0.0, timeout.toDouble() - idle.toDouble()) else null
+            o.put("idle_timeout", JSONObject().put("state", state).put("timeout_s", nul(timeout)).put("remaining_s", nul(remaining?.let { Math.round(it) }))
+                .put("note", when (state) {
+                    "Ready" -> "klippy's [idle_timeout] (default gcode TURN_OFF_HEATERS then M84) switches the heaters off after ${timeout?.let { "%.0f".format(it.toDouble()) }} s without movement while klippy is running, so a long soak with no moves is cut by it"
+                    "Printing" -> "klippy is processing moves: [idle_timeout] does not run now"
+                    else -> "[idle_timeout] is Idle: it has already fired (or no move has happened since klippy started) and does not fire again until the next move"
+                }))
+        }
+        return o
+    }
 
     override fun statusJson(): JSONObject {
         val s = status
