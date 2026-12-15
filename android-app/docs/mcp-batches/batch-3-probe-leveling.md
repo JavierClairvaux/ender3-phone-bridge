@@ -29,6 +29,8 @@
    * Test on fake-klipper with a short `SET_IDLE_TIMEOUT`: the heaters must never drop, `resends` must be 0.
    * The Marlin hold needs nothing (no idle timeout; its `M85` is armed only for a print job).
 
+6. **One source for `ch340_serial.py`.** The CH340 driver exists twice: `legacy/ch340_serial.py` (the old command-line scripts import it) and `android-app/app/src/main/python/ch340_serial.py` (what the app embeds), and they are kept identical by hand. Find a better way to copy it, so there is one source and the build or a check enforces it: for example a Gradle task that copies it into the app's python source dir before the build (and the app copy ignored by git), or a CI/test check that fails when they differ, or drop the legacy copy. Check the USAGE.md and README mentions after the change.
+
 ## Real-printer smoke check
 Five-point on the levelled bed (spread under 0.3 mm); `probe_trigger_scan` at the centre reproduces
 `M851 Z-1.71`; `probe_point repeat 5` at the centre spreads under 0.02; `mesh_verify` passes on the saved mesh and

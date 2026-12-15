@@ -6,7 +6,9 @@ OctoPrint drives Klipper). So the controller, job streaming, pause/resume/cancel
 MCP all work unchanged.
 
 Status: built and tested against klippy's own fake MCU, and against Klipper's real firmware (host build) over the
-USB relay on the emulator. **Not yet run on a real Klipper board, nor on the phone.**
+USB relay on the emulator. **Running on the phone against a real SKR Mini E3 V3.0 with a BLTouch** since December 2026:
+MCP batches 1 and 2 were smoke-checked on it (heating, moves, settings, soaks, waits, unplugging the USB cable, a
+25-point `BED_MESH_CALIBRATE`); see the PROGRESS table in `mcp-batches/README.md` for the dates.
 
 ## Detection
 

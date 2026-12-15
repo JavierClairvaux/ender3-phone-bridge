@@ -128,7 +128,7 @@ A pause requested during a resume's reheat returns to `paused` (still parked); a
 ## Status of testing
 
 - **Real hardware:** see the [README](../README.md#status) for what has been verified.
-- **TLS:** Let's Encrypt staging issuance for `printer.theconsortio.xyz` ran end to end from the app on the phone (arm64) and on the emulator; the served chain verified against the staging root (curl, openssl, the MCP SDK), and the TXT name was restored to zero records. Production issuance is not done yet.
+- **TLS:** Let's Encrypt staging issuance for `printer.example.com` ran end to end from the app on the phone (arm64) and on the emulator; the served chain verified against the staging root (curl, openssl, the MCP SDK), and the TXT name was restored to zero records. Production issuance was done afterwards on the phone, and REST and MCP were verified over HTTPS with the system trust store.
 - **Simulator and emulator only:** pause/park/reheat/resume sequences and exact state restore; the `M85` disarm paths; pause during a heat wait; resend handling (checksum errors injected into a 405-line job); thermal-runaway and disconnect handling; Doze survival (forced deep idle on an emulator, which doesn't suspend the CPU like a phone does).
 - **Not tested anywhere:** unplug and replug during a print, the USB permission-denied path, `/api/reset_board` on hardware, real-phone Doze with battery management, and sustained full-rate RX.
 

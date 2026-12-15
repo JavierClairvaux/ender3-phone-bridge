@@ -226,13 +226,13 @@ While the printer is busy (same definition as above), a Telegram message when: t
 `GET /api/tls`:
 
 ```json
-{"enabled": true, "https_port": 8443, "https_running": true, "domain": "printer.theconsortio.xyz",
+{"enabled": true, "https_port": 8443, "https_running": true, "domain": "printer.example.com",
  "source": "acme", "acme_directory_setting": "staging", "cert_directory": "staging",
- "issuer": "(STAGING) Baloney Bulgur YE2 (Let's Encrypt)", "subject": "printer.theconsortio.xyz",
- "san": ["printer.theconsortio.xyz"], "not_before": "2026-10-06T02:56:11+00:00",
+ "issuer": "(STAGING) Baloney Bulgur YE2 (Let's Encrypt)", "subject": "printer.example.com",
+ "san": ["printer.example.com"], "not_before": "2026-10-06T02:56:11+00:00",
  "not_after": "2027-01-04T02:56:10+00:00", "days_left": 90.0, "serial": "2cfb...", "sha256": "...",
  "last_renewal": 1791258885000, "last_error": null, "godaddy_credentials_set": true,
- "acme_email": "javcabr@gmail.com", "dns_zone": "theconsortio.xyz", "acme_configured": true,
+ "acme_email": "you@example.com", "dns_zone": "example.com", "acme_configured": true,
  "renewal_due": null, "next_check_at": 1791345285000,
  "issuance": {"state": "succeeded", "trigger": "manual", "steps": ["<ms> TXT record added ...", "..."],
               "result": {"cert": {...}, "cleanup": {"restored": true, "records_now": 0}, "seconds": 55}}}

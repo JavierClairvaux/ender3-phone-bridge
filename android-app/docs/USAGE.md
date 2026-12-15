@@ -102,7 +102,7 @@ curl --cacert printer-ca.pem https://<tls_domain>:8443/api/status
 Regenerating the self-signed certificate (`POST /api/tls/self_signed`) creates a new CA, so clients must fetch it again.
 
 **2. Let's Encrypt via GoDaddy DNS-01.** The app proves control of `tls_domain` by publishing a temporary `_acme-challenge` TXT record through the GoDaddy API, so the phone needs no inbound internet access. It needs:
-- `tls_domain` (for example `printer.theconsortio.xyz`) inside a GoDaddy-managed domain (`tls_dns_zone`, default: the last two labels);
+- `tls_domain` (for example `printer.example.com`) inside a GoDaddy-managed domain (`tls_dns_zone`, default: the last two labels);
 - `acme_email` (Let's Encrypt account contact; agreeing to the Let's Encrypt terms is implied);
 - `acme_directory`: `staging` (default, untrusted test certificates) or `production`;
 - the GoDaddy API credentials `KEY:SECRET` (write-only; stored encrypted).

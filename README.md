@@ -1,169 +1,139 @@
-# ender3-phone-bridge
+# Printer Bridge (ender3-phone-bridge)
 
-These scripts drive a Creality Ender 3 (Marlin 1.1.6.2) from a rooted Android phone in Termux, over the phone's USB-C OTG port. The printer's CH340 USB-serial chip (`1a86:7523`) is handled by a driver that runs entirely in userspace, because the phone's kernel has no `ch341` driver built in or loadable, so it never creates a `/dev/ttyUSB0`.
+An Android phone that sits next to a 3D printer and runs it: it holds the USB connection, streams the print, and
+serves a web dashboard, a REST API, an **MCP server** (so Claude Code and other MCP clients can operate the printer)
+and Telegram notifications. No Raspberry Pi, no OctoPrint, no Moonraker.
 
-> **Status: confirmed working on real hardware.** Tested on a rooted Redmi Note 9 (LineageOS, Termux, `pyusb` backend) against a real Ender 3: chip version read back correctly, `M115` returned the real firmware banner after a DTR-triggered reboot, `M105` temp polling worked, `G28` physically homed all three axes, and a full ~3900-line sliced print job streamed and completed end to end with no kernel serial driver involved at any point. Use the numbered steps below to reproduce it on your own device.
+It works with two kinds of firmware:
 
-> **Android app:** there is now also a native Android app in [`android-app/`](android-app/) that drives the printer through Android's USB Host API (via Chaquopy, reusing `ch340_serial.py`) and adds a dashboard, REST API, MCP server and Telegram notifications. The Termux scripts below still work.
+- **Marlin**: the stock Ender 3 board (CH340 USB-serial, Marlin 1.1.6.2) and the SKR Mini E3 V3.0 (native USB CDC,
+  Marlin 2).
+- **Klipper**: klippy runs **inside the app** (embedded Python), so a Klipper printer needs nothing but the phone.
+  Tested on an SKR Mini E3 V3.0 with a BLTouch.
 
-## Files
+The app detects the board: plug a printer in and it works out which firmware it is talking to (USB ids first, then the
+board's own `M115` reply).
 
-| File | Purpose | Talks to printer? |
-|---|---|---|
-| `ch340_serial.py` | The driver. `CH340Serial` is a pyserial-like object: `write`, `read`, `readline`, `in_waiting`, `reset_input_buffer`, `close`, `dtr`/`rts`. It has two backends: `pyusb` (libusb) and `usbfs` (raw ioctls, no libusb). | – |
-| `test_usb_probe.py` | Layer 0: opens the chip and reads its version and status registers. | No, chip only |
-| `test_m115.py` | Layer 1: opens the port (resetting the board), shows the boot banner, sends `M115`. | Read-only |
-| `test_status.py` | Layer 2: sends `M105` every 5 s and prints hotend and bed temperatures. | Read-only |
-| `print_gcode_phone.py` | Layer 3: streams a G-code file and executes it live, one line at a time. Same flow control as `print_gcode.py` on the Linux host, plus an `M85` inactivity-shutdown timer sent at the start as a firmware-level safety net (see "SD card workflow" below for why this matters less there). | **Prints**, needs to stay connected the whole time |
-| `sd_upload.py` | Writes a `.gcode` file onto the printer's SD card over serial (`M28`/`M29`) - fast disk I/O, not real print motion. Optional `--start` to also kick off the print immediately after. | Writes only (or starts, with `--start`) |
-| `sd_start.py` | Selects and starts a file already on the SD card (`M23`+`M24`). | **Starts** a print, then you can disconnect |
-| `sd_status.py` | Polls SD print progress (`M27`) every few seconds. | Read-only |
-| `sd_list.py` | Lists files on the SD card (`M20`). | Read-only |
-| `run_termux_usb.sh` | Fallback for running any of the above without root, through `termux-usb`. | – |
-
-### SD card workflow (recommended for long prints)
-
-`print_gcode_phone.py` streams G-code live and needs the phone connected for the entire print - for a multi-hour job that means staying vulnerable to a jostled cable, the phone's background-process policy, or an unverified long-duration driver session for the whole time (see the project's incident notes on a real 3-hour print for what this looks like in practice).
-
-Printing from the SD card sidesteps nearly all of that: Marlin reads G-code directly off the card and runs the print autonomously, no host connection required once it starts. The phone's job shrinks from "stay connected for 3 hours" to "stay connected for the ~minute it takes to upload the file":
-
-```sh
-python sd_upload.py my_part.gcode PART.GCO --start   # upload + start in one step
-# ...or separately:
-python sd_upload.py my_part.gcode PART.GCO
-python sd_start.py PART.GCO
-
-# now you can disconnect entirely - the printer keeps going on its own
-
-python sd_status.py                                   # check progress later, any time
+```
+ printer  <--USB-->  phone (Printer Bridge app)  <--Wi-Fi / tailnet-->  browser, curl, Claude Code, Telegram
 ```
 
-Notes:
-- **Use an 8.3-safe SD filename** (e.g. `PART.GCO`, not `my_cool_part_v2.gcode`). Marlin's file listing (`M20`) can show long names, but file *selection* (`M23`) resolves through the DOS short name the filesystem auto-generates for any long name - an 8.3-safe name from the start avoids any ambiguity about what that generated short name actually is.
-- **exFAT isn't supported** by this era of Marlin's SD stack - format the card FAT16 or FAT32. Practically only matters above ~32GB anyway; anything smaller formats as FAT16/FAT32 by default on any OS.
-- If `sd_upload.py` reports `M28 FAILED`, check that a card is actually inserted and formatted correctly - the same `echo:TF init fail` boot message covered in the failure-modes table below shows up here too if the card reader can't see a card.
+## How it works
 
-Every script accepts the same options: `--backend {auto,pyusb,usbfs}`, `--device /dev/bus/usb/BBB/DDD`, `--fd N`, `--init {kernel,legacy}`, `--no-reset`, `--baud N` and `--debug`. `--debug` logs every control transfer and every byte received or sent.
+1. **Install** the app on the phone and plug the printer into its USB port. Android asks for USB permission once.
+   Control the phone over wireless ADB, since the printer uses the only USB port.
+2. **Set an API token** in the app. The dashboard is at `http://<phone-ip>:8080/` (HTTPS on `:8443` if enabled).
+3. **Unlock the printer.** The safety lock starts on and allows only read-only commands (`M115`, `M105`, `M503`,
+   `M114`, `M119`). Turn it off in Settings or with `POST /api/config {"real_safety_lock": false}` to heat and move.
+4. **Print.** Slice with the start G-code that homes and heats, upload with `PUT /api/files/<name>`, then start it from
+   the dashboard, `POST /api/print` or the MCP `start_print`. The job runs entirely on the phone; nothing else needs to
+   stay connected.
+5. **Operate by hand or with an agent.** Heating, moves, fans, settings, soaks, waits and timers are MCP tools (or
+   `POST /api/gcode` for raw G-code). While a print is running the printer belongs to the job: heating and motion are
+   refused.
+6. **Get told.** Telegram messages for print done, errors, soaks, waits and a lost link; the dashboard and `/api/status`
+   show live state.
 
-## 1. Setup in Termux
+## What it does
 
-```sh
-pkg update
-pkg install -y python libusb clang
-pip install pyusb
-```
-
-`clang` is only there in case pip needs to build something; pyusb itself is pure Python.
-
-To copy the folder onto the phone, use `scp -P 8022 -r ender3-phone-bridge u0_a184@<phone>:~/`, or put it in `~/storage/shared` and copy it from there. Then:
-
-```sh
-cd ~/ender3-phone-bridge
-```
-
-## 2. Running as root
-
-On Android, `/dev/bus/usb/001/002` is owned by `root:usb` with mode `0660`. The Termux user isn't in the `usb` group, so libusb or usbfs has to run as root to open it. That's also why a plain run as the Termux user fails with `[Errno 13] Access denied`, which is expected.
-
-`su` gives you a minimal shell that doesn't have Termux's `PATH` or `LD_LIBRARY_PATH`. So pass the full path to Python and export the library path yourself:
-
-```sh
-P=/data/data/com.termux/files/usr
-su -c "export PATH=$P/bin:\$PATH LD_LIBRARY_PATH=$P/lib; cd $PWD && python test_usb_probe.py"
-```
-
-Or install `tsu` (`pkg install tsu`), which keeps the Termux environment:
-
-```sh
-tsu -c "python test_usb_probe.py"   # or just run `tsu`, then python ... at the # prompt
-```
-
-The driver looks for libusb at `$PREFIX/lib/libusb-1.0.so`, falling back to `/data/data/com.termux/files/usr/lib/libusb-1.0.so`. So under `su` it finds the library even if `find_library` doesn't.
-
-SELinux shouldn't get in the way, since Magisk's `su` runs in the permissive `magisk` domain. If you use a different root solution and see `EACCES` even as uid 0, SELinux is the likely cause.
-
-### Fallback without root: `termux-usb`
-
-This needs the Termux:API app and `pkg install termux-api`.
-
-```sh
-termux-usb -l                        # lists e.g. ["/dev/bus/usb/001/002"]
-./run_termux_usb.sh test_m115.py     # Android shows a "allow access" dialog the first time
-```
-
-The wrapper runs `termux-usb -r -E -e <script>`. Android opens the device and hands over its file descriptor in `TERMUX_USB_FD`, and `ch340_serial.py` detects that and uses its `usbfs` backend on it.
-
-## 3. Finding the device when bus or device numbers change
-
-The device number changes every time the cable is replugged. You normally don't need to care: `pyusb` looks the device up by VID:PID, and `usbfs` searches sysfs itself. To check by hand:
-
-```sh
-for d in /sys/bus/usb/devices/*/; do echo "$d -> $(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null) bus=$(cat "$d/busnum" 2>/dev/null) dev=$(cat "$d/devnum" 2>/dev/null)"; done
-```
-
-`1a86:7523 bus=1 dev=2` corresponds to `/dev/bus/usb/001/002`. `python ch340_serial.py` prints the same thing and also runs a self-check of the baud-rate math. The self-check needs no hardware. To list what pyusb sees:
-
-```sh
-python -c "import usb.core; [print(hex(d.idVendor), hex(d.idProduct), d.bus, d.address) for d in usb.core.find(find_all=True)]"
-```
-
-## 4. Test in this order (all as root)
-
-```sh
-python ch340_serial.py                  # 0a. divisor math: 115200 -> 0xcc03 (0xcc83 with bit 7); lists CH340 node
-python test_usb_probe.py                # 0b. opens chip, prints version; nothing sent to printer
-python test_usb_probe.py --init-test    # 0c. full init + listens 3 s; still sends nothing
-python test_m115.py                     # 1.  expect boot banner, then FIRMWARE_NAME:Marlin 1.1.6.2 ... MACHINE_TYPE:Ender-3, ok
-python test_status.py                   # 2.  temps every 5 s, Ctrl+C to stop
-python print_gcode_phone.py file.gcode  # 3.  real print, only after 1 and 2 pass
-```
-
-If the default `auto` backend fails, repeat the step with `--backend usbfs`. If it still fails, add `--debug` and save the output.
-
-## 5. Failure modes and what they mean
-
-| Symptom | Meaning / next step |
+| Area | Details |
 |---|---|
-| `USBError: [Errno 13] Access denied` / `PermissionError` / `EACCES` opening `/dev/bus/usb/...` | Not running as root. Use `su -c` / `tsu` as in section 2, or the `termux-usb` fallback. |
-| `pyusb could not load libusb-1.0` | `pkg install libusb`, and export `LD_LIBRARY_PATH=$PREFIX/lib` under `su`. |
-| `pyusb/libusb found no 1a86:7523 device` while sysfs shows it | libusb couldn't enumerate devices on this Android build. The `auto` backend falls back to `usbfs` on its own; `--backend usbfs` forces it. |
-| `[Errno 16] Resource busy` on claim | Something else holds the interface: another script, or an Android app that took the device. Kill it or replug. The driver already tries to detach a kernel driver. |
-| Timeout or `EPIPE` on the **first** control transfer (`0x5F` read version) | The chip isn't answering vendor requests. Check the VID:PID and the cable, and replug. |
-| Timeout or `EPIPE` on a **later** init transfer (`0xA1`, `0x9A`) | The request codes or values don't suit this chip revision. Try `--init legacy`, send the `--debug` output, and compare it against `ch341.c`. |
-| Init OK, but `test_m115` shows **garbage** (`\xff`, `\x00`, random bytes) | The baud divisor is wrong. Try `--init legacy`. Also try `--baud 250000` in case this firmware build is set to 250000. |
-| Init OK, **nothing at all** received, and no boot banner | Either the DTR pulse didn't reset the board, or RX isn't working. Run `test_m115.py --no-reset` and see whether `M115` gets an answer. If it answers, only the reset is missing, which is harmless. |
-| Replies arrive in bursts of 32 bytes or late | The "don't wait for a full packet" bit (0x80 in the divisor register) isn't taking effect. Send the chip version from `test_usb_probe.py`. |
-| `CH340Error: USB read failed` mid-run | The device disconnected, e.g. the cable was bumped or the phone suspended USB. Replug and reopen. |
-| Boot banner shows `echo:TF init fail` | Marlin can't see an SD card: nothing inserted, card unreadable, or an unsupported filesystem. Harmless if you're only using `print_gcode_phone.py`'s live streaming, but `sd_upload.py`/`sd_start.py`/`sd_list.py` need this fixed first - check the card is inserted and formatted FAT16/FAT32 (not exFAT). |
+| Printing | Streams G-code with line numbers, checksums and resend handling; pause with park, retract and reheat; resume restores position and state; cancel works in any state. Survives backgrounding and screen-off (foreground service). |
+| Dashboard and API | Responsive web dashboard, REST API, native status screen. Every control call needs an API token. |
+| MCP server | Streamable-HTTP MCP at `/mcp`, same tools on Marlin and Klipper (see below). |
+| Operations and timers | Long commands (homing, mesh, PID, heat waits) never hold a request: they come back as an operation with a `job_id`. `hold_temperature` soaks, `wait_for`, `notify` and `schedule_notification` run in the app, so a soak finishes with no session open. |
+| Notifications | Telegram for print done, print error, soaks and waits. Link-loss messages only when something was running (a print, a soak, a heater on): an idle printer stays silent. |
+| Phone alerts | While the printer is busy: low battery and not charging, thermal throttling, Wi-Fi or VPN drop, slow responses. |
+| Safety | Real-printer safety lock (read-only commands only, on by default), heater limits from the firmware config, motion refused until homed, Klipper hotend-fan check, heating and motion refused during a print, `M85` inactivity shutdown on Marlin during a print. |
+| HTTPS | Optional: self-signed certificate, or Let's Encrypt (DNS-01 through the GoDaddy API) obtained and renewed by the app. |
+| Testing without a printer | Built-in simulated Marlin, a text-level fake Klipper, and real klippy against a fake MCU. |
 
-## 6. Where the protocol comes from, and how sure we are
+## MCP tools
 
-Primary source: the mainline Linux `drivers/usb/serial/ch341.c`, checked against current `torvalds/linux` master.
+The tool set is built in batches (see [`android-app/docs/mcp-batches/README.md`](android-app/docs/mcp-batches/README.md)
+and the spec in [`android-app/docs/MCP-ROADMAP.md`](android-app/docs/MCP-ROADMAP.md)).
 
-**High confidence.** These values are copied straight from `ch341.c`:
-- Control request types: `0x40` (vendor, device, OUT) and `0xC0` (vendor, device, IN), with a 1000 ms timeout.
-- Init order, as in `ch341_configure()`:
-  1. `0x5F` read version (2 bytes)
-  2. `0xA1` serial init (`wValue=0`, `wIndex=0`)
-  3. `0x9A` write register pair `0x1312` (DIVISOR<<8 | PRESCALER), set to the divisor value
-  4. `0x9A` write register pair `0x2518` (LCR2<<8 | LCR), set to `0xC3` (RX+TX enable, 8 data bits, no parity, 1 stop bit). This step is skipped when the chip version is below `0x30`, as in the kernel.
-  5. `0xA4` modem control, set to `~mcr`
-- Baud math: a line-by-line port of `ch341_get_divisor()`. **115200 → `0xCC03`**: prescaler 3, divisor 52 at the lower base clock, giving an actual rate of 115384.6 bps (+0.16 %). The older driver formula produces the same `0xCC03`, which is a useful cross-check.
-- Bit 7 (`0x80`) is ORed into the divisor value when the chip version is above `0x27`, giving `0xCC83`. Without it the chip holds received data until a full 32-byte packet arrives, which would stall short replies like `ok`.
-- Modem control lines: DTR is bit 5 and RTS is bit 6, sent inverted as `wValue` of request `0xA4`. `0xFF9F` means both are asserted, `0xFFFF` means both are released.
-- Modem status: register pair `0x0706` read with `0x95`; the bits are inverted.
-- Quirk detection: if reading register `0x05` with `0x95` returns `EPIPE`, the chip gets the limited-prescaler quirk. That quirk doesn't affect 115200.
+| Batch | Status | Adds |
+|---|---|---|
+| 0 | done | capability profile per board, `send_gcode`, `board_info`, `server_info`, the `supported:false` convention |
+| 1 | done | `set_temperature`, `cooldown`, `move`, `park`, `steppers`, `endstops`, `fan`, `get_settings`, `set_setting`, `save_settings`, `reset_settings`, `phone_status`, richer `get_status` |
+| 2 | done | `get_operation`, `cancel_operation`, `hold_temperature`, `wait_for`, `notify`, `schedule_notification`, async `send_gcode`, disconnect notices, phone alerts |
+| 3 to 9 | planned | probe and leveling, mesh and tuning, print safety and files, diagnostics, firmware flashing, operating-guide resource and prompts, extras |
 
-**Confirmed on hardware** (Redmi Note 9, LineageOS, rooted, `pyusb` backend, default `kernel` init mode):
-- **DTR auto-reset.** On open, the driver releases DTR and RTS, waits 100 ms, then asserts both — the same edge Linux produces when it opens the tty. The Ender 3's Melzi board couples DTR to RESET through a capacitor, and it does reset: `test_m115` showed the real `start` / `echo:Marlin 1.1.6.2` boot banner. If it doesn't on your board, use `--no-reset`.
-- **The default init sequence and `pyusb` backend**, end to end, including a full real print job.
+The nine original tools (`start_print`, `get_status`, `pause`, `resume`, `cancel`, `home`, `check_temps`,
+`list_print_history`, `list_files`) are unchanged. Not available yet through MCP: uploading a G-code file (use
+`PUT /api/files/<name>`, see the API reference).
 
-**Best-effort. Not needed on the test device, so still unverified:**
-- **`--init legacy`.** This is the sequence from the older Linux driver (before about v5.5), also used by `usb-serial-for-android`'s `Ch34xSerialDriver`. It adds reads of `0x2518` and `0x0706`, writes `0xC3` to `0x2518`, sends `0xA1` with `0x501F`/`0xD90A`, and writes a second baud register, `0x0F2C` (set to `0x08` for 115200). It's there in case the default sequence misbehaves on a different chip revision.
-- **The `usbfs` backend.** It calls `USBDEVFS_CONTROL`, `USBDEVFS_BULK` and `USBDEVFS_CLAIMINTERFACE` directly, with the struct layouts from `linux/usbdevice_fs.h` computed through ctypes. On 64-bit these come to `0xC0185500`, `0xC0185502` and `0x8004550F`, which match the known values. Descriptor parsing was tested on a synthetic CH340 descriptor, but `pyusb` is what actually ran on the phone, so this remains an untested fallback for Android builds where libusb can't enumerate devices as root.
+## Status
 
-**Design choices worth knowing about:**
-- A background thread keeps reading from bulk IN, **one 32-byte packet per transfer**, into a buffer. That buffer drives `in_waiting`, `read` and `readline`. Reading one packet at a time matters: when a larger bulk read times out, both usbfs and pyusb throw away the bytes already received.
-- `readline()` follows pyserial: it returns everything up to and including `\n`. On timeout it returns whatever partial data it has, or `b""` if there's none. `timeout=None` blocks forever.
-- Writes are synchronous bulk OUT transfers in chunks of up to 1024 bytes, with a 5 s write timeout. `flush()` does nothing.
-- `close()` releases DTR and RTS, like `HUPCL` on Linux. That doesn't reset the board.
+Tested on a Redmi Note 9 Pro (LineageOS 22.2).
+
+Verified on real hardware:
+
+- **Ender 3, Marlin 1.1.6.2:** full prints of 7,329, 147,423 and 352,009 lines (the longest 4 h 23 min) with zero
+  resends; connect and reconnect without resetting the board; heating, homing and leveling moves; dashboard, REST and
+  MCP over Wi-Fi; Telegram.
+- **SKR Mini E3 V3.0 with BLTouch on Klipper** (MCP batches 1 and 2): heating, safe moves, settings, fans, soaks with
+  `hold_temperature` (including klippy's idle timeout cutting a long soak and the hold putting the target back),
+  `wait_for`, timers and Telegram messages, unplugging the USB cable idle (silent) and during a soak (message with what
+  the board does with the heaters), and a 25-point `BED_MESH_CALIBRATE`.
+- **SKR Mini E3 V3.0 on Marlin 2:** detection and two 5,003-line bench jobs (no heaters or motors), and the MCP
+  foundation tools (batch 0).
+
+Only tested against simulators so far: Marlin on the MCP batches 1 and 2 tools; pause, park and resume on a real print;
+unplug and replug during a print; `/api/reset_board`; Doze and battery-optimization behaviour over a long print.
+
+Test suites run on an emulator with the fake and simulated backends: Marlin 248 checks, fake Klipper 218, real klippy
+on a fake MCU 96 (`android-app/tools/`).
+
+## Quick start
+
+You need JDK 21, the Android SDK, a Python 3.13 interpreter for the build (`uv python install 3.13` gives one without
+touching the system Python), and a phone you can install on with `adb`. The printer takes the phone's USB port, so use
+wireless ADB.
+
+```bash
+cd android-app
+./gradlew -Pabi=arm64-v8a -Pbackend=real assembleDebug      # phone build
+./gradlew -Pabi=x86_64 assembleDebug                         # emulator build
+# Klipper support: add -PklipperDir=/path/to/klipper (Klipper is GPLv3 and is not part of this repository)
+./deploy_phone.sh connect <phone-ip>:<adb-port>
+./deploy_phone.sh install && ./deploy_phone.sh start
+```
+
+Then open `http://<phone-ip>:8080/`. Update with `adb install -r`; never uninstall, which wipes the settings, API
+token and USB permission. The full guide is in [`android-app/README.md`](android-app/README.md).
+
+## Repository layout
+
+| Path | What |
+|---|---|
+| [`android-app/`](android-app/) | The Android app (Kotlin and embedded Python), its docs and its test tools |
+| [`android-app/docs/USAGE.md`](android-app/docs/USAGE.md) | Install, backends, safety lock, printing, pause and resume, Telegram, HTTPS, recovery, testing |
+| [`android-app/docs/API.md`](android-app/docs/API.md) | REST and MCP reference |
+| [`android-app/docs/DESIGN.md`](android-app/docs/DESIGN.md) | Architecture, hardware findings, known limits |
+| [`android-app/docs/KLIPPER.md`](android-app/docs/KLIPPER.md) | The Klipper backend: how klippy runs in the app, differences from Marlin, what the board does when the host is lost |
+| [`android-app/docs/mcp-batches/`](android-app/docs/mcp-batches/) | The MCP build plan and progress table |
+| [`legacy/`](legacy/) | `ch340_serial.py` (the CH340 userspace driver the app embeds a copy of, in `android-app/app/src/main/python/`) and the early command-line scripts built on it. No longer used; kept for reference ([notes](legacy/README.md)) |
+
+## History
+
+- **Sep 2026:** the starting point: a userspace CH340 driver, since the phone's kernel has no driver for the chip.
+- **Oct 2026:** the native Android app (Chaquopy, Python 3.13), pause and resume with park, MCP server, Telegram,
+  HTTPS with Let's Encrypt, a responsive dashboard, support for the SKR Mini E3 V3.0, and MCP batch 0.
+- **Dec 2026:** Klipper backend (klippy inside the app), MCP batches 0 to 2 on both firmwares.
+
+## Security
+
+- Control endpoints and `/mcp` need an API token. Over plain HTTP the token travels in clear text: use a trusted LAN or
+  a tailnet, or turn on HTTPS.
+- The Telegram bot token and chat id are entered in the app and are never stored in this repository. GoDaddy
+  credentials are kept on the phone only, encrypted with an Android Keystore key.
+- Heating and motion go through the safety lock, the firmware heater limits and the job guard. A board that loses its
+  host cuts the heaters on its own: Marlin through the `M85` timer the app arms during a print, Klipper through the
+  MCU's own heater `max_duration` (about 3 s).
+
+## License
+
+GPL-2.0 (see [`LICENSE`](LICENSE)); the CH340 protocol logic is a close port of Linux's `ch341.c`. A build that bundles
+Klipper contains GPLv3 code.
