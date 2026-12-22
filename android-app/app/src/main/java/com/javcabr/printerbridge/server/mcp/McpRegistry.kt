@@ -22,6 +22,7 @@ class McpRegistry(ctx: ToolContext) {
             HeatMotionTools,
             AsyncTools,
             ProbeTools,
+            DiagnosticsTools,
         )
     }
 }

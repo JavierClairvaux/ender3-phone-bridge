@@ -1,5 +1,7 @@
 # Batch 6: diagnostics and operations
 
+**Status: done (2026-12-22), Marlin and Klipper, tested on the emulator; the real-printer smoke check below is still to do.** See the PROGRESS row in `README.md`, `../API.md` (MCP batch 6) and `../KLIPPER.md` (batch 6).
+
 **Goal:** the checks and recovery steps we did through logs and shell. Read `README.md` first. Needs batches 0, 1.
 
 ## Tools

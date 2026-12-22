@@ -268,7 +268,7 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
     }
 
     fun connectAsync() = Thread {
-        try { connectBackend(null) } catch (e: Exception) { Log.w(TAG, "connect (${settings.backend}) failed: ${e.message}") }
+        try { connectBackend(null) } catch (e: Exception) { Log.w(TAG, "connect (${settings.backend}) failed: ${e.message}"); DiagLog.record("W", "connect", "connect (${settings.backend}) failed: ${e.message}") }
     }.start()
 
     override fun disconnectPrinter(): JSONObject = controller.disconnect()
@@ -353,6 +353,7 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
     /** The link dropped: tell the person only as much as the situation deserves (see [LinkNotices]); the controller already wrote it to the log. */
     override fun onLinkLost(loss: LinkLoss) {
         linkNotices.onLost(loss)
+        DiagLog.usbError(loss.kind, loss.message)   // MCP batch 6: service_health, get_log
         handler.post { updateNotification(force = true) }
     }
 
@@ -497,6 +498,7 @@ class PrinterService : Service(), ControllerEvents, BridgeHost {
             "interactive=${pm.isInteractive} conn=${s.getJSONObject("connection").optString("state")} " +
             "job=${j?.optString("state")} ${j?.optInt("lines_done")}/${j?.optInt("lines_total")} (${j?.optDouble("progress_pct")}%) " +
             "hotend=${s.getJSONObject("temps").opt("hotend")} wake=${wakeLock?.isHeld}")
+        DiagLog.heartbeat("uptime=${(SystemClock.elapsedRealtime() - createdAt) / 1000}s conn=${s.getJSONObject("connection").optString("state")} job=${j?.optString("state")} wake=${wakeLock?.isHeld} idle=${pm.isDeviceIdleMode}")   // MCP batch 6
     }
 
     private fun createChannel() {

@@ -63,6 +63,9 @@ interface PrinterConnection {
      * [points] (probe bed XY as `[x, y]` pairs), in-process, no G-code. Null on Marlin.
      */
     fun klipperMesh(points: List<Pair<Double, Double>>): JSONObject? = null
+
+    /** MCP batch 6, Klipper backends only: every [tmcXXXX] driver from klippy's own objects plus a live register read each (`klipper_link.drivers_json`). Null on Marlin. */
+    fun klipperDrivers(): JSONObject? = null
 }
 
 /** Raised when a command is refused by the real-hardware safety lock. */

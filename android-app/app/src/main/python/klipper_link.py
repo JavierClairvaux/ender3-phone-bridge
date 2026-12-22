@@ -435,6 +435,15 @@ class KlipperHost:
         return json.dumps(r, default=str)
 
 
+    def drivers_json(self, timeout_s=10.0):
+        """MCP batch 6: every [tmcXXXX] stepper driver from klippy's own objects (run and hold current, mode, microsteps, the
+        DRV_STATUS flags klippy's periodic check keeps) plus one live register read per driver as a connection test. In-process."""
+        import json
+        r = self._on_reactor(_collect_drivers, timeout_s, "drivers")
+        if "error" not in r:
+            r["at"] = int(time.time() * 1000)
+        return json.dumps(r, default=str)
+
 def _collect_profile(p, eventtime, bundled_version):
     """Runs on klippy's reactor thread. See KlipperHost.profile_json."""
     errors = []
@@ -766,6 +775,84 @@ def _query_endstops(p, eventtime):
         if a in ("x", "y", "z"):
             res["axes"][a] = v
     return res
+
+
+# DRV_STATUS flags (klippy extras/tmc.py TMCErrorCheck): errors stop the printer when klippy's own 1 s check sees them, warnings do not.
+_TMC_ERR_FLAGS = ("ot", "s2ga", "s2gb", "s2vsa", "s2vsb")
+_TMC_WARN_FLAGS = ("otpw", "t120", "t143", "t150", "t157")
+
+
+def _collect_drivers(p, eventtime):
+    """Runs on klippy's reactor thread. See KlipperHost.drivers_json. Uses only what klippy e6c3e65 has: the tmc object's
+    get_status(), its FieldHelper (fields cached from the config: en_pwm_mode / en_spreadcycle, mres) and mcu_tmc.get_register()
+    (what DUMP_TMC uses), so a UART that does not answer gives klippy's own "Unable to read tmc uart" message."""
+    msg, category = p.get_state_message()
+    out = {"state": category, "state_message": msg, "drivers": [], "errors": []}
+    cf = {}
+    try:
+        cf = p.lookup_object("configfile").get_status(eventtime).get("settings") or {}
+    except Exception as e:  # noqa
+        out["errors"].append("configfile: %s" % e)
+    for name, obj in sorted(p.lookup_objects(), key=lambda o: o[0]):
+        parts = name.split()
+        if len(parts) < 2 or not parts[0].startswith("tmc"):
+            continue
+        d = {"name": name, "chip": parts[0], "stepper": " ".join(parts[1:])}
+        try:
+            st = obj.get_status(eventtime)
+            d["run_current"] = _num(st.get("run_current"))
+            d["hold_current"] = _num(st.get("hold_current"))
+            d["temperature"] = _num(st.get("temperature"))
+            drv = st.get("drv_status")
+            # klippy checks DRV_STATUS every second only while the stepper is enabled; disabled -> drv_status None
+            d["checks_running"] = drv is not None
+            d["drv_status"] = drv
+        except Exception as e:  # noqa
+            d["status_error"] = "%s: %s" % (type(e).__name__, e)
+        fields = getattr(obj, "fields", None)
+        if fields is not None:
+            try:
+                if fields.lookup_register("en_pwm_mode") is not None:
+                    d["mode"] = "stealthchop" if fields.get_field("en_pwm_mode") else "spreadcycle"
+                elif fields.lookup_register("en_spreadcycle") is not None:
+                    d["mode"] = "spreadcycle" if fields.get_field("en_spreadcycle") else "stealthchop"
+                if fields.lookup_register("mres") is not None:
+                    d["microsteps"] = 256 >> fields.get_field("mres")
+            except Exception as e:  # noqa
+                d["fields_error"] = "%s: %s" % (type(e).__name__, e)
+        d["stealthchop_threshold"] = _num(_cfg_get(cf, name, "stealthchop_threshold"))
+        d["sense_resistor"] = _num(_cfg_get(cf, name, "sense_resistor"))
+        mcu_tmc = getattr(obj, "mcu_tmc", None)
+        d["interface"] = "uart" if mcu_tmc is not None and type(mcu_tmc).__name__.startswith("MCU_TMC_uart") else (
+            "spi" if mcu_tmc is not None and "SPI" in type(mcu_tmc).__name__ else None)
+        regs = getattr(mcu_tmc, "name_to_reg", {}) or {}
+        reg = "DRV_STATUS" if "DRV_STATUS" in regs else None
+        if category != "ready":
+            d["connection"] = "unknown"
+            d["connection_note"] = "klippy is not ready (%s): no live read" % category
+        elif mcu_tmc is None or reg is None:
+            d["connection"] = "unknown"
+            d["connection_note"] = "this driver type has no DRV_STATUS read here"
+        else:
+            try:
+                val = mcu_tmc.get_register(reg)
+                d["register"] = {"name": reg, "value": "0x%08x" % val}
+                if d["interface"] == "spi" and val in (0, 0xffffffff):
+                    d["connection"] = "suspect"
+                    d["connection_note"] = "DRV_STATUS read as all %s: the SPI line may be open" % ("LOW" if val == 0 else "HIGH")
+                else:
+                    d["connection"] = "ok"
+                if fields is not None:
+                    live = fields.get_reg_fields(reg, val)
+                    d["live_flags"] = {k: v for k, v in live.items() if v}
+            except Exception as e:  # noqa
+                d["connection"] = "error"
+                d["connection_note"] = str(e)
+        flags = d.get("live_flags") or d.get("drv_status") or {}
+        d["errors"] = [f for f in _TMC_ERR_FLAGS if flags.get(f)]
+        d["warnings"] = [f for f in _TMC_WARN_FLAGS if flags.get(f)]
+        out["drivers"].append(d)
+    return out
 
 
 def create(klippy_dir, config_path, log_path, io=None, cdc=None, sim_dict=None, sim_out=None, version=None):
