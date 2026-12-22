@@ -414,6 +414,10 @@ async def main():
         env.token = args.token
         await e2e_batch6.run(env)
 
+        # ---- batch 7: firmware_info, settings backup and restore, post_flash_check, reboot_board (fake only), sd_card
+        import e2e_batch7
+        await e2e_batch7.run(env)
+
         connect("fake")
     ok = sum(results)
     print(f"{ok}/{len(results)} checks passed")

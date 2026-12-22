@@ -536,8 +536,12 @@ def _collect_profile(p, eventtime, bundled_version):
     def mcu():
         m = p.lookup_object("mcu")
         st = m.get_status(eventtime)
+        consts = st.get("mcu_constants") or {}
         return {"name": "mcu", "version": st.get("mcu_version"), "serial": (cfg.get("mcu") or {}).get("serial"),
-                "baud": (cfg.get("mcu") or {}).get("baud")}
+                "baud": (cfg.get("mcu") or {}).get("baud"),
+                # batch 7 (firmware_info): what the MCU image reports about its own build (klippy mcu.py get_status)
+                "build_versions": st.get("mcu_build_versions"), "mcu": consts.get("MCU"),
+                "clock_freq": consts.get("CLOCK_FREQ")}
     out["mcu"] = part("mcu", mcu, {"name": "mcu"})
     out["printer"] = {k: cfg.get("printer", {}).get(k) for k in ("kinematics", "max_velocity", "max_accel")} if cfg.get("printer") else None
     out["errors"] = errors

@@ -23,6 +23,7 @@ class McpRegistry(ctx: ToolContext) {
             AsyncTools,
             ProbeTools,
             DiagnosticsTools,
+            FirmwareTools,
         )
     }
 }

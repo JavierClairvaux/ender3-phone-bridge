@@ -394,6 +394,17 @@ class FakeMarlin {
                         "echo:Stepper motor currents:", "echo:  M906 X580 Y580 Z580", "echo:Linear Advance:", "echo:  M900 K${fmt(linAdvK)}")
                 l.forEach(::emit); emit("ok")
             }
+            // batch 7: the board's SD card (M21 init, M20 list). The Marlin 2 boards have a card with G-code files and the FIRMWARE.CUR their bootloader left;
+            // the Marlin 1.1.6 fake has none ("SD init fail", as its boot banner says). M20 L adds the long names (LONG_FILENAME_HOST_SUPPORT).
+            "M21" -> { if (marlin2 || skr) emit("echo:SD card ok") else emit("echo:SD init fail"); emit("ok") }
+            "M20" -> {
+                if (!(marlin2 || skr)) { emit("echo:No SD card"); emit("ok"); return }
+                val long = words.drop(1).any { it.uppercase() == "L" }
+                emit("Begin file list")
+                for ((short, size, name) in SD_FILES) emit(if (long) "$short $size $name" else "$short $size")
+                emit("End file list"); emit("ok")
+            }
+            "M906" -> emit("ok")       // TMC currents: accepted (restore_settings re-applies the M503 line); the fake keeps no state for it
             "M73", "M117", "M220", "M221", "M205", "M201", "M203", "M400", "M413", "G4", "G21" -> { if (code == "G4") sleep(((param(words, 'P') ?: 0.0) / timeScale).toLong()); emit("ok") }
             "M122" -> {
                 if (!skr) { emit("echo:Unknown command: \"$cmd\""); emit("ok"); return }
@@ -506,6 +517,8 @@ class FakeMarlin {
         const val TAG = "PrinterBridge.fake"
         const val AMBIENT = 24.0
         val REPORTS = setOf("M105", "M114", "M115", "M119", "M503")
+        /** The fake SD card of the Marlin 2 boards: (8.3 name, bytes, long name). */
+        val SD_FILES = listOf(Triple("CUBE~1.GCO", 123456L, "cube.gcode"), Triple("BENCHY~1.GCO", 2345678L, "benchy.gcode"), Triple("FIRMWARE.CUR", 186412L, "FIRMWARE.CUR"))
         const val MIN_EXTRUDE_TEMP = 170.0
         val DEFAULTS = mapOf("m206z" to -3.3, "m851z" to -1.71, "stepsE" to 93.0, "accelPrint" to 500.0, "accelTravel" to 500.0)
 

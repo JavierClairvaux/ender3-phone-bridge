@@ -1,5 +1,10 @@
 # Batch 7: firmware flashing support
 
+**Status: done (Marlin and Klipper, emulator-tested; see PROGRESS in `README.md`).** Built: `firmware_info`, `backup_settings`, `restore_settings`,
+`post_flash_check`, `reboot_board` (simulated backends only), `sd_card` (`server/mcp/FirmwareTools.kt`, `SettingsBackups.kt`), and the laptop helper
+`tools/flash_prepare.py` (`prepare`, `verify`, `self-test`; it prints the card commands and never writes a card or flashes). Not built: the
+`flash_firmware` prompt (the server has no MCP prompts yet: batch 8). Klipper: see `../KLIPPER.md` "MCP on Klipper (batch 7)".
+
 **Goal:** make a firmware flash a guided, checked procedure. Read `README.md` first. Needs batches 0, 1.
 Spec: `../MCP-ROADMAP.md` section 3b.
 

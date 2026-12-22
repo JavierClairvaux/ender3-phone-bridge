@@ -71,6 +71,18 @@ class FakeKlipper {
     private fun touch() { lastMoveAt = System.currentTimeMillis(); idleActive = true }
     /** Every executed command, for sequence tests. */
     val commandLog = java.util.Collections.synchronizedList(ArrayList<String>())
+    /**
+     * Batch 7: a real printer.cfg (in the app's cache dir) that the fake reads at every (re)start, as klippy does: the probe z_offset comes from
+     * its SAVE_CONFIG block, and SAVE_CONFIG rewrites that block and keeps the old file as `printer-YYYYMMDD_HHMMSS.cfg`, like klippy's configfile.py.
+     * A config without a `[printer]` section leaves the fake in state `error` (klippy: "Config error") until a restart with a good file.
+     * Seeded fresh (and the old copies removed) when the app process starts, so every test run begins the same.
+     */
+    val configFile: java.io.File = java.io.File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp", "fake-klipper/printer.cfg")
+    /** FIRMWARE_RESTART count (the MCU itself restarted; RESTART only restarts klippy). */
+    @Volatile var mcuBoots = 0
+    init {
+        try { configFile.parentFile?.let { d -> d.mkdirs(); d.listFiles()?.forEach { it.delete() } }; configFile.writeText(seedConfig(probeZOffset)) } catch (_: Exception) {}
+    }
     @Volatile private var sink: ((String) -> Unit)? = null
     private val input = LinkedBlockingQueue<String>()
     @Volatile private var running = false
@@ -90,7 +102,31 @@ class FakeKlipper {
         emit("!! $message")
         emit("// Klipper state: Shutdown")
     }
-    fun firmwareRestart() { manualActive = false; pinDeployed = false; idleActive = false; unsavedProfiles.clear(); state = "ready"; stateMessage = "Printer is ready"; hotend = 24.0; bed = 24.0; hotendTarget = 0.0; bedTarget = 0.0; homed = false; x = 0.0; y = 0.0; z = 0.0; fan = 0; steppersOn = false; originX = 0.0; originY = 0.0; originZ = 0.0 }
+    fun firmwareRestart() { manualActive = false; pinDeployed = false; idleActive = false; unsavedProfiles.clear(); state = "ready"; stateMessage = "Printer is ready"; hotend = 24.0; bed = 24.0; hotendTarget = 0.0; bedTarget = 0.0; homed = false; x = 0.0; y = 0.0; z = 0.0; fan = 0; steppersOn = false; originX = 0.0; originY = 0.0; originZ = 0.0; loadConfig() }
+
+    /** klippy reads printer.cfg when it starts: the fake takes the probe z_offset from the SAVE_CONFIG block, and refuses a file without [printer]. */
+    private fun loadConfig() {
+        val text = try { configFile.readText() } catch (e: Exception) { return }
+        val (regular, auto) = splitAutosave(text)
+        if (!Regex("(?m)^\\[printer\\]").containsMatchIn(regular)) { state = "error"; stateMessage = "Config error: Section 'printer' not found"; return }
+        Regex("(?m)^#\\*# z_offset = (-?[0-9.]+)").find(auto)?.let { m -> m.groupValues[1].toDoubleOrNull()?.let { probeZOffset = it } }
+    }
+
+    /** klippy's SAVE_CONFIG: the old file is renamed to printer-YYYYMMDD_HHMMSS.cfg, the new one has the updated SAVE_CONFIG block. */
+    private fun writeSaveConfig() {
+        try {
+            val (regular, auto) = splitAutosave(configFile.readText())
+            var block = if (auto.isEmpty()) "#*# [bltouch]\n#*# z_offset = 0.000\n" else auto
+            block = block.replace(Regex("(?m)^#\\*# z_offset = .*$"), String.format(Locale.US, "#*# z_offset = %.3f", probeZOffset))
+            for (name in unsavedProfiles.sorted()) if (meshProfiles.containsKey(name) && !block.contains("#*# [bed_mesh $name]")) block += "#*#\n#*# [bed_mesh $name]\n#*# version = 1\n"
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(java.util.Date())
+            var backup = java.io.File(configFile.parentFile, "printer-$stamp.cfg"); var n = 1
+            while (backup.exists()) backup = java.io.File(configFile.parentFile, "printer-$stamp-${n++}.cfg")
+            val tmp = java.io.File(configFile.parentFile, "printer_autosave.cfg")
+            tmp.writeText(regular.trimEnd() + "\n" + AUTOSAVE_HEADER + block)
+            configFile.renameTo(backup); tmp.renameTo(configFile)
+        } catch (_: Exception) {}
+    }
 
     fun triggerError(kind: String) = when (kind) {
         "drop_targets" -> { hotendTarget = 0.0; bedTarget = 0.0 }       // what [idle_timeout] or a person at the printer does: no fault
@@ -129,7 +165,7 @@ class FakeKlipper {
 
     fun profileJson(): JSONObject = JSONObject()
         .put("state", state).put("state_message", stateMessage)
-        .put("version", VERSION).put("config_file", "/fake/printer.cfg")
+        .put("version", VERSION).put("config_file", configFile.path)
         .put("probe", JSONObject().put("present", true).put("type", "bltouch").put("x_offset", -44.0).put("y_offset", -5.0).put("z_offset", probeZOffset).put("samples", 1.0))
         .put("bed_mesh", JSONObject().put("present", true).put("profile_name", meshProfile ?: "")
             .put("profiles", JSONArray(meshProfiles.keys.sorted())).put("mesh_min", JSONArray(listOf(15.0, 15.0))).put("mesh_max", JSONArray(listOf(190.0, 215.0)))
@@ -140,7 +176,8 @@ class FakeKlipper {
         .put("max_velocity", 300.0).put("max_accel", 3000.0).put("square_corner_velocity", 5.0)
         .put("homed_axes", if (homed) "xyz" else "")
         .put("safe_z_home", JSONObject().put("xy", JSONArray(listOf(154.0, 115.0))).put("z_hop", 10.0))
-        .put("mcu", JSONObject().put("name", "mcu").put("version", "v0.12.0-fake").put("serial", "/dev/ttyACM0").put("baud", 250000))
+        .put("mcu", JSONObject().put("name", "mcu").put("version", MCU_VERSION).put("serial", "/dev/ttyACM0").put("baud", 250000)
+            .put("build_versions", "gcc: (fake) 10.3.1 binutils: (fake) 2.38").put("mcu", "stm32g0b1xx").put("clock_freq", 64000000))
         .put("errors", JSONArray())
 
     /** What `klipper_link.status_json` returns for the real thing (same keys). */
@@ -175,7 +212,7 @@ class FakeKlipper {
                 .put("z_min", if (meshLoaded) meshMatrix.minOf { r -> r.min() } else JSONObject.NULL).put("z_max", if (meshLoaded) meshMatrix.maxOf { r -> r.max() } else JSONObject.NULL))
             .put("manual_probe", JSONObject().put("is_active", manualActive).put("z_position", if (manualActive) manualZ else JSONObject.NULL))
             .put("steppers_enabled", JSONObject().put("stepper_x", steppersOn).put("stepper_y", steppersOn).put("stepper_z", steppersOn).put("extruder", steppersOn))
-            .put("settings", JSONObject().put("steppers", steppers).put("max_z_velocity", 5.0).put("max_z_accel", 100.0).put("config_file", "/fake/printer.cfg")
+            .put("settings", JSONObject().put("steppers", steppers).put("max_z_velocity", 5.0).put("max_z_accel", 100.0).put("config_file", configFile.path)
                 .put("pid", JSONObject().put("extruder", JSONObject().put("control", "pid").put("kp", 21.03).put("ki", 1.38).put("kd", 80.12))
                     .put("heater_bed", JSONObject().put("control", "pid").put("kp", 54.027).put("ki", 0.77).put("kd", 948.182)))
                 .put("run_current", JSONObject().put("tmc2209 stepper_x", 0.58).put("tmc2209 stepper_y", 0.58).put("tmc2209 stepper_z", 0.58).put("tmc2209 extruder", 0.65)))
@@ -354,6 +391,7 @@ class FakeKlipper {
             "FAKE_PENDING" -> savePending = true
             "FAKE_PROBE" -> probeState = kv("STATE") ?: "open"
             "FAKE_PENDING_MESH" -> unsavedProfiles.add(kv("PROFILE") ?: "default")
+            "FAKE_MCU_VERSION" -> MCU_VERSION = kv("V") ?: VERSION
             "FAKE_HOTEND_FAN" -> hotendFanPresent = (kv("PRESENT") ?: "1") != "0"
             "M104", "M109", "M140", "M190" -> {
                 val t = p('S') ?: 0.0
@@ -376,9 +414,9 @@ class FakeKlipper {
             "SAVE_CONFIG" -> {
                 saveConfigCount++
                 if (!savePending && unsavedProfiles.isEmpty()) { emit("ok"); return }      // klippy: nothing pending, nothing written, no restart
-                savePending = false; unsavedProfiles.clear(); acceptedZOffset?.let { probeZOffset = it; acceptedZOffset = null }; emit("ok"); firmwareRestart(); emit("// Klipper state: Disconnect"); emit("// Klipper state: Ready"); return
+                acceptedZOffset?.let { probeZOffset = it; acceptedZOffset = null }; writeSaveConfig(); savePending = false; unsavedProfiles.clear(); emit("ok"); firmwareRestart(); emit("// Klipper state: Disconnect"); emit("// Klipper state: Ready"); return
             }
-            "RESTART", "FIRMWARE_RESTART" -> { firmwareRestart(); emit("ok"); emit("// Klipper state: Disconnect"); emit("// Klipper state: Ready"); return }
+            "RESTART", "FIRMWARE_RESTART" -> { if (w == "FIRMWARE_RESTART") mcuBoots++; firmwareRestart(); emit("ok"); emit("// Klipper state: Disconnect"); emit("// Klipper state: Ready"); return }
             "M112", "EMERGENCY_STOP" -> { shutdown("Shutdown due to M112 command"); emit("ok"); return }
             "FAKE_ERROR" -> { emit("!! ${words.drop(1).joinToString(" ").ifEmpty { "Error evaluating 'gcode_macro': fake" }}") }
             else -> emit("// Unknown command:\"$w\"")
@@ -443,6 +481,18 @@ class FakeKlipper {
             return m[j0][i0] * (1 - a) * (1 - b) + m[j0][i0 + 1] * a * (1 - b) + m[j0 + 1][i0] * (1 - a) * b + m[j0 + 1][i0 + 1] * a * b
         }
         const val VERSION = "v0.12.0-fake-0-gabcdef"
+        /** The MCU image the fake board reports: built from the same revision as the fake klippy (FAKE_MCU_VERSION V= changes it). */
+        @Volatile var MCU_VERSION = VERSION
+        const val AUTOSAVE_HEADER = "\n#*# <---------------------- SAVE_CONFIG ---------------------->\n#*# DO NOT EDIT THIS BLOCK OR BELOW. The contents are auto-generated.\n#*#\n"
+        /** (regular part, the SAVE_CONFIG block below the header without the header); the block is empty when there is none. */
+        fun splitAutosave(text: String): Pair<String, String> {
+            val i = text.indexOf(AUTOSAVE_HEADER)
+            return if (i < 0) text to "" else text.substring(0, i) to text.substring(i + AUTOSAVE_HEADER.length)
+        }
+        fun seedConfig(zOffset: Double): String = "# fake-klipper printer.cfg: the test backend's config (not a real machine config)\n" +
+            "[mcu]\nserial: /dev/ttyACM0\n\n[printer]\nkinematics: cartesian\nmax_velocity: 300\nmax_accel: 3000\n\n" +
+            "[bltouch]\nsensor_pin: ^PC14\ncontrol_pin: PA1\nx_offset: -44\ny_offset: -5\n\n[bed_mesh]\nmesh_min: 30, 30\nmesh_max: 190, 190\nprobe_count: 5, 5\n" +
+            AUTOSAVE_HEADER + String.format(Locale.US, "#*# [bltouch]\n#*# z_offset = %.3f\n#*#\n#*# [bed_mesh default]\n#*# version = 1\n#*# points =\n#*# \t-0.210000, -0.141250, -0.072500, -0.003750, 0.065000\n#*# x_count = 5\n#*# y_count = 5\n", zOffset)
         val REPORTS = setOf("M105", "M114", "M115", "STATUS", "GET_POSITION")
         val shared: FakeKlipper by lazy { FakeKlipper() }
     }
@@ -481,5 +531,6 @@ class FakeKlipperConnection(private val k: FakeKlipper = FakeKlipper.shared) : P
         "sim_max_accel" to k.maxAccel, "sim_max_velocity" to k.maxVelocity, "sim_pressure_advance" to k.pressureAdvance, "sim_e_rotation" to k.eRotation,
         "sim_save_pending" to k.savePending, "sim_save_config_count" to k.saveConfigCount, "sim_hotend_target" to k.hotendTarget, "sim_bed_target" to k.bedTarget,
         "sim_lines_processed" to k.linesProcessed, "sim_extruded_mm" to k.extrudedMm, "sim_idle_fired" to k.idleFired, "sim_idle_timeout" to k.idleTimeoutS, "sim_probe_count" to k.probeCount,
-        "sim_mesh_profile" to k.meshProfile, "sim_manual_probe" to k.manualActive)
+        "sim_mesh_profile" to k.meshProfile, "sim_manual_probe" to k.manualActive,
+        "sim_mcu_boots" to k.mcuBoots, "sim_probe_z_offset" to k.probeZOffset, "sim_state_message" to k.stateMessage)
 }
