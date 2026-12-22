@@ -1,6 +1,6 @@
 # Termux scripts (the original workflow, no longer used)
 
-> **Not used any more.** This is where the project started (September 2026): Python scripts that drive an Ender 3 from a rooted Android phone in Termux, with a userspace CH340 driver. The Android app in [`android-app/`](../android-app/) replaced all of it and embeds the same driver (`ch340_serial.py`). These notes are kept for the protocol background. See the [main README](../README.md) for the app.
+> **Not used any more.** This is where the project started (September 2026): Python scripts that drive an Ender 3 from a rooted Android phone in Termux, with a userspace CH340 driver. The Android app in [`android-app/`](../android-app/) replaced all of it and embeds the same driver (`ch340_serial.py`; this directory holds the only source, the app build copies it). These notes are kept for the protocol background. See the [main README](../README.md) for the app.
 
 These scripts drive a Creality Ender 3 (Marlin 1.1.6.2) from a rooted Android phone in Termux, over the phone's USB-C OTG port. The printer's CH340 USB-serial chip (`1a86:7523`) is handled by a driver that runs entirely in userspace, because the phone's kernel has no `ch341` driver built in or loadable, so it never creates a `/dev/ttyUSB0`.
 

@@ -57,6 +57,12 @@ interface PrinterConnection {
 
     /** Klipper backends only: query every endstop and the probe in-process (waits for klippy's G-code mutex). Null on Marlin. */
     fun klipperEndstops(): JSONObject? = null
+
+    /**
+     * Klipper backends only: the active bed mesh in full (matrix, bounds, saved profiles) and klippy's own interpolated height at each of
+     * [points] (probe bed XY as `[x, y]` pairs), in-process, no G-code. Null on Marlin.
+     */
+    fun klipperMesh(points: List<Pair<Double, Double>>): JSONObject? = null
 }
 
 /** Raised when a command is refused by the real-hardware safety lock. */

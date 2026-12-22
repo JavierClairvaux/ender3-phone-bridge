@@ -233,8 +233,8 @@ object SlowCommands {
     private val BOTH = setOf("G28", "M109", "M190", "M400", "G4", "M116")
     /** Marlin: mesh probing, PID autotune, probe repeatability, gantry levelling, M303. */
     private val MARLIN = setOf("G29", "G30", "G32", "G33", "G34", "M303", "M48", "M600")
-    /** Klipper: its own probing, calibration and waiting commands. The commands that need `SAVE_CONFIG` afterwards are slow themselves. */
-    private val KLIPPER = setOf("BED_MESH_CALIBRATE", "PID_CALIBRATE", "PROBE_ACCURACY", "PROBE_CALIBRATE", "Z_TILT_ADJUST", "QUAD_GANTRY_LEVEL",
+    /** Klipper: its own probing, calibration and waiting commands (a PROBE is a few seconds on a BLTouch: it deploys, descends slowly, stows). The commands that need `SAVE_CONFIG` afterwards are slow themselves. */
+    private val KLIPPER = setOf("BED_MESH_CALIBRATE", "PID_CALIBRATE", "PROBE", "PROBE_ACCURACY", "PROBE_CALIBRATE", "Z_TILT_ADJUST", "QUAD_GANTRY_LEVEL",
         "SCREWS_TILT_CALCULATE", "TEMPERATURE_WAIT", "BED_SCREWS_ADJUST", "MANUAL_PROBE", "DELTA_CALIBRATE", "CALIBRATE_Z", "AXIS_TWIST_COMPENSATION_CALIBRATE")
 
     fun isSlow(word: String): Boolean { val w = word.uppercase(); return w in BOTH || w in MARLIN || w in KLIPPER }

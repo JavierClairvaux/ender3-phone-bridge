@@ -119,7 +119,7 @@ token and USB permission. The full guide is in [`android-app/README.md`](android
 | [`android-app/docs/DESIGN.md`](android-app/docs/DESIGN.md) | Architecture, hardware findings, known limits |
 | [`android-app/docs/KLIPPER.md`](android-app/docs/KLIPPER.md) | The Klipper backend: how klippy runs in the app, differences from Marlin, what the board does when the host is lost |
 | [`android-app/docs/mcp-batches/`](android-app/docs/mcp-batches/) | The MCP build plan and progress table |
-| [`legacy/`](legacy/) | `ch340_serial.py` (the CH340 userspace driver the app embeds a copy of, in `android-app/app/src/main/python/`) and the early command-line scripts built on it. No longer used; kept for reference ([notes](legacy/README.md)) |
+| [`legacy/`](legacy/) | `ch340_serial.py` (the CH340 userspace driver: the one source, which the app build copies into itself) and the early command-line scripts built on it. No longer used; kept for reference ([notes](legacy/README.md)) |
 
 ## History
 

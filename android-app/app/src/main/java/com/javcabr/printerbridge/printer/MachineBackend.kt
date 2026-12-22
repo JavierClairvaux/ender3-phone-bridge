@@ -42,6 +42,26 @@ interface MachineBackend {
     fun homedAxes(): String?
 
     /**
+     * Batch 3: add this to a native Z (what the probe prints) to get the logical Z that G-code uses. Marlin: `M206 Z` (logical = native + M206);
+     * Klipper: minus the gcode homing origin (logical = native - origin). Null when the offset cannot be read.
+     */
+    fun logicalZOffset(): Double?
+
+    /**
+     * Batch 3: a fresh read of the active bed mesh, same shape on both firmwares: `{loaded, type, profile, profiles, saved, grid [columns, rows],
+     * matrix (rows = Y index, columns = X index), bounds {x_min x_max y_min y_max} (the probe's bed XY of the first and last mesh point),
+     * bounds_source, z_min, z_max, at: [{x, y, z}] for each of [points] (probe bed XY)}`. Marlin: M503 (the bounds are not reported: [bounds] is
+     * the assumption the caller passes); Klipper: klippy's own mesh object, in-process, with klippy's interpolation at each point.
+     */
+    fun mesh(points: List<Pair<Double, Double>>, bounds: DoubleArray? = null): JSONObject
+
+    /** Klipper: klippy's manual probe (PROBE_CALIBRATE ... ACCEPT) state `{is_active, z_position}`; null on Marlin. */
+    fun manualProbe(): JSONObject? = null
+
+    /** Klipper: the config items SAVE_CONFIG would write (`bed_mesh default`, `bltouch` ...); empty on Marlin. */
+    fun pendingConfig(): List<String> = emptyList()
+
+    /**
      * What happens to the heaters if the host goes away (the answer to "how long until the firmware cuts the heaters?"). Never invented:
      * `{mechanism, armed, note, ...}` with `remaining_s` only when the firmware really has a countdown that the app can compute.
      * Marlin: the M85 inactivity timer, armed only while a print job runs. Klipper: no countdown; the MCU stops the heaters within seconds of losing klippy.
@@ -121,6 +141,37 @@ class MarlinMachine(private val ctl: PrinterController) : MachineBackend {
         return JSONObject().put("fans", arr).put("automatic_known", auto.length() > 0)
             .put("note", if (auto.length() > 0) "automatic fans come from the quirks registry for this board (source: board key ${ctl.profile?.boardKey}); Marlin does not report them"
                 else "this board is not in the quirks registry with automatic fans: Marlin does not report them, so none are listed (not the same as none existing)")
+    }
+
+    override fun logicalZOffset(): Double? = (settingsCache ?: try { settings() } catch (_: Exception) { null })?.optJSONObject("home_offset")?.opt0("z")?.let { (it as Number).toDouble() }
+
+    override fun mesh(points: List<Pair<Double, Double>>, bounds: DoubleArray?): JSONObject {
+        val s = settings()
+        val m = s.optJSONObject("mesh") ?: JSONObject()
+        val lv = s.optJSONObject("leveling")
+        val loaded = m.optBoolean("loaded")
+        val b = bounds ?: doubleArrayOf(30.0, 190.0, 30.0, 190.0)       // x_min x_max y_min y_max: M503 does not list where the mesh points are
+        val out = JSONObject().put("loaded", loaded).put("type", nul(lv?.opt0("type"))).put("profile", JSONObject.NULL).put("profiles", JSONArray()).put("saved", JSONObject.NULL)
+            .put("leveling_on", nul(lv?.opt0("on"))).put("grid", nul(m.opt0("grid"))).put("matrix", m.opt("matrix") ?: JSONArray())
+            .put("z_min", nul(m.opt0("z_min"))).put("z_max", nul(m.opt0("z_max")))
+            .put("bounds", JSONObject().put("x_min", b[0]).put("x_max", b[1]).put("y_min", b[2]).put("y_max", b[3]))
+            .put("bounds_source", if (bounds != null) "caller" else "assumed: Marlin does not report where the mesh points are (30..190 mm, the printer's 5 x 5 grid)")
+        val at = JSONArray()
+        val mat = m.optJSONArray("matrix")
+        if (loaded && mat != null && mat.length() >= 2) for ((x, y) in points) at.put(JSONObject().put("x", x).put("y", y).put("z", bilinear(mat, b, x, y)))
+        return out.put("at", at)
+    }
+
+    private fun bilinear(mat: JSONArray, b: DoubleArray, x: Double, y: Double): Any {
+        val rows = mat.length(); val cols = mat.getJSONArray(0).length()
+        if (cols < 2) return JSONObject.NULL
+        val fi = ((x - b[0]) / (b[1] - b[0]) * (cols - 1)).coerceIn(0.0, (cols - 1).toDouble()); val fj = ((y - b[2]) / (b[3] - b[2]) * (rows - 1)).coerceIn(0.0, (rows - 1).toDouble())
+        val i0 = minOf(fi.toInt(), cols - 2); val j0 = minOf(fj.toInt(), rows - 2); val a = fi - i0; val c = fj - j0
+        val v00 = (mat.getJSONArray(j0).opt(i0) as? Number)?.toDouble() ?: return JSONObject.NULL
+        val v10 = (mat.getJSONArray(j0).opt(i0 + 1) as? Number)?.toDouble() ?: return JSONObject.NULL
+        val v01 = (mat.getJSONArray(j0 + 1).opt(i0) as? Number)?.toDouble() ?: return JSONObject.NULL
+        val v11 = (mat.getJSONArray(j0 + 1).opt(i0 + 1) as? Number)?.toDouble() ?: return JSONObject.NULL
+        return v00 * (1 - a) * (1 - c) + v10 * a * (1 - c) + v01 * (1 - a) * c + v11 * a * c
     }
 
     override fun softLimits(): Map<String, Double> = ctl.profile?.limits ?: emptyMap()
@@ -320,6 +371,37 @@ class KlipperMachine(private val ctl: PrinterController) : MachineBackend {
     }
 
     override fun homedAxes(): String? = (status ?: run { refresh(); status })?.optJSONObject("toolhead")?.optString("homed_axes")
+
+    override fun logicalZOffset(): Double? {
+        val o = fresh().optJSONObject("gcode_move")?.optJSONArray("homing_origin") ?: return null
+        return if (o.length() > 2 && !o.isNull(2)) -o.getDouble(2) else null
+    }
+
+    override fun mesh(points: List<Pair<Double, Double>>, bounds: DoubleArray?): JSONObject {
+        val c = conn() ?: throw IOException("printer not connected")
+        val r = c.klipperMesh(points) ?: throw IOException("this backend does not report klippy's bed mesh")
+        r.optString("error").takeIf { it.isNotEmpty() }?.let { throw IOException(it) }
+        if (!r.optBoolean("present")) return JSONObject().put("loaded", false).put("type", JSONObject.NULL).put("profile", JSONObject.NULL).put("profiles", JSONArray()).put("saved", JSONObject.NULL)
+            .put("grid", JSONObject.NULL).put("matrix", JSONArray()).put("z_min", JSONObject.NULL).put("z_max", JSONObject.NULL).put("bounds", JSONObject.NULL).put("at", JSONArray())
+            .put("note", "printer.cfg has no [bed_mesh] section")
+        val name = if (r.isNull("profile_name")) null else r.optString("profile_name").ifEmpty { null }
+        val mn = r.optJSONArray("mesh_min"); val mx = r.optJSONArray("mesh_max")
+        val pending = pendingConfig()
+        // BED_MESH_CALIBRATE and BED_MESH_PROFILE SAVE put the profile in klippy's memory and queue it for SAVE_CONFIG: on disk only after that
+        val onDisk = name != null && pending.none { it == "bed_mesh $name" }
+        return JSONObject().put("loaded", name != null).put("type", "bed_mesh").put("profile", nul(name)).put("profiles", r.optJSONArray("profiles") ?: JSONArray())
+            .put("saved", if (name == null) JSONObject.NULL else onDisk).put("leveling_on", name != null)
+            .put("grid", nul(r.opt0("grid"))).put("matrix", r.optJSONArray("mesh_matrix") ?: JSONArray()).put("probed_matrix", r.optJSONArray("probed_matrix") ?: JSONArray())
+            .put("z_min", nul(r.opt0("z_min"))).put("z_max", nul(r.opt0("z_max")))
+            .put("bounds", if (mn != null && mx != null && mn.length() >= 2 && mx.length() >= 2) JSONObject().put("x_min", mn.getDouble(0)).put("x_max", mx.getDouble(0)).put("y_min", mn.getDouble(1)).put("y_max", mx.getDouble(1)) else JSONObject.NULL)
+            .put("bounds_source", "klippy bed_mesh mesh_min / mesh_max").put("at", r.optJSONArray("at") ?: JSONArray())
+    }
+
+    override fun manualProbe(): JSONObject? = fresh().optJSONObject("manual_probe")
+
+    override fun pendingConfig(): List<String> = try {
+        fresh().optJSONArray("save_config_pending_items")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList()
+    } catch (_: Exception) { emptyList() }
 
     override fun hostLossCutoff(): JSONObject {
         // fresh when klippy answers quickly, else the cached block: this runs while a link is being lost

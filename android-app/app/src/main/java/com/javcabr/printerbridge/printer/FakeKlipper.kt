@@ -22,7 +22,33 @@ class FakeKlipper {
     @Volatile var bed = 24.0; @Volatile var bedTarget = 0.0
     @Volatile var x = 0.0; @Volatile var y = 0.0; @Volatile var z = 0.0; @Volatile var e = 0.0
     @Volatile var homed = false
-    @Volatile var meshLoaded = true
+    /** The active bed mesh profile (null = none loaded) and the profiles klippy holds, with the matrix of each (rows = Y index, columns = X index; heights are what klippy stores: probe trigger minus z_offset). */
+    @Volatile var meshProfile: String? = "default"
+    val meshProfiles = java.util.concurrent.ConcurrentHashMap<String, Array<DoubleArray>>().also { it["default"] = defaultMatrix() }
+    /** Profiles that exist only in memory: BED_MESH_CALIBRATE and BED_MESH_PROFILE SAVE queue them, SAVE_CONFIG writes them (and restarts). */
+    val unsavedProfiles: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    val meshLoaded: Boolean get() = meshProfile != null
+    @Volatile var meshMatrix: Array<DoubleArray> = defaultMatrix()
+    /** The real bed (FAKE_BED TILT=): an X tilt in mm across 80 mm that the stored mesh does not know about, and FAKE_BED NOISE= probe scatter. */
+    @Volatile var bedTilt = 0.0
+    @Volatile var probeNoise = 0.0005
+    @Volatile var probeCount = 0
+    @Volatile var probeFailures = 0
+    /** Real milliseconds one probe takes (FAKE_BED MS=): a test can watch a long probing command run. */
+    @Volatile var probeMs = 0L
+    /** BLTouch pin: BLTOUCH_DEBUG COMMAND=pin_down / pin_up. */
+    @Volatile var pinDeployed = false
+    /** PROBE_CALIBRATE ... ACCEPT/ABORT (klippy's manual_probe): the trigger height found, the z_offset the config had, and where the nozzle is (native Z). */
+    @Volatile var manualActive = false
+    @Volatile var manualTriggerZ = 0.0
+    @Volatile var manualZ = 0.0
+    @Volatile var probeZOffset = 1.71
+    @Volatile var acceptedZOffset: Double? = null
+    /** klippy's [idle_timeout]: SET_IDLE_TIMEOUT TIMEOUT=s. Ready after a move or heater command, Idle after it fires (TURN_OFF_HEATERS + M84). */
+    @Volatile var idleTimeoutS = 600.0
+    @Volatile var idleActive = false
+    @Volatile var idleFired = 0
+    @Volatile var busy = false
     @Volatile var linesProcessed = 0L
     /** Part fan, 0..255 (M106 S / M107). The heater_fan follows the hotend above 50 C, the controller_fan the motors. */
     @Volatile var fan = 0
@@ -41,6 +67,8 @@ class FakeKlipper {
     @Volatile var reportDelayMs = 0L
     /** Wall clock of the last move or homing (0 = none since start): klippy's [idle_timeout] is Idle until then, Ready afterwards. */
     @Volatile var lastMoveAt = 0L
+    /** Heater commands count as activity for [idle_timeout] (klippy's heaters.set_temperature registers a lookahead callback), as do moves. */
+    private fun touch() { lastMoveAt = System.currentTimeMillis(); idleActive = true }
     /** Every executed command, for sequence tests. */
     val commandLog = java.util.Collections.synchronizedList(ArrayList<String>())
     @Volatile private var sink: ((String) -> Unit)? = null
@@ -50,7 +78,7 @@ class FakeKlipper {
 
     fun attach(s: (String) -> Unit) {
         sink = s
-        if (!running) { running = true; Thread(::loop, "fake-klipper").apply { isDaemon = true; start() } }
+        if (!running) { running = true; Thread(::loop, "fake-klipper").apply { isDaemon = true; start() }; Thread(::idleWatch, "fake-klipper-idle").apply { isDaemon = true; start() } }
     }
     fun detach() { sink = null; input.clear() }
     fun feed(line: String) { input.put(line) }
@@ -62,7 +90,7 @@ class FakeKlipper {
         emit("!! $message")
         emit("// Klipper state: Shutdown")
     }
-    fun firmwareRestart() { state = "ready"; stateMessage = "Printer is ready"; hotend = 24.0; bed = 24.0; hotendTarget = 0.0; bedTarget = 0.0; homed = false; x = 0.0; y = 0.0; z = 0.0; fan = 0; steppersOn = false; originX = 0.0; originY = 0.0; originZ = 0.0 }
+    fun firmwareRestart() { manualActive = false; pinDeployed = false; idleActive = false; unsavedProfiles.clear(); state = "ready"; stateMessage = "Printer is ready"; hotend = 24.0; bed = 24.0; hotendTarget = 0.0; bedTarget = 0.0; homed = false; x = 0.0; y = 0.0; z = 0.0; fan = 0; steppersOn = false; originX = 0.0; originY = 0.0; originZ = 0.0 }
 
     fun triggerError(kind: String) = when (kind) {
         "drop_targets" -> { hotendTarget = 0.0; bedTarget = 0.0 }       // what [idle_timeout] or a person at the printer does: no fault
@@ -77,10 +105,10 @@ class FakeKlipper {
     fun profileJson(): JSONObject = JSONObject()
         .put("state", state).put("state_message", stateMessage)
         .put("version", VERSION).put("config_file", "/fake/printer.cfg")
-        .put("probe", JSONObject().put("present", true).put("type", "bltouch").put("x_offset", -44.0).put("y_offset", -5.0).put("z_offset", 1.71).put("samples", 1.0))
-        .put("bed_mesh", JSONObject().put("present", true).put("profile_name", if (meshLoaded) "default" else "")
-            .put("profiles", JSONArray(listOf("default"))).put("mesh_min", JSONArray(listOf(15.0, 15.0))).put("mesh_max", JSONArray(listOf(190.0, 215.0)))
-            .put("grid", JSONArray(listOf(5, 5))).put("z_min", -0.21).put("z_max", 0.34).put("probe_count", "5,5").put("algorithm", "bicubic"))
+        .put("probe", JSONObject().put("present", true).put("type", "bltouch").put("x_offset", -44.0).put("y_offset", -5.0).put("z_offset", probeZOffset).put("samples", 1.0))
+        .put("bed_mesh", JSONObject().put("present", true).put("profile_name", meshProfile ?: "")
+            .put("profiles", JSONArray(meshProfiles.keys.sorted())).put("mesh_min", JSONArray(listOf(15.0, 15.0))).put("mesh_max", JSONArray(listOf(190.0, 215.0)))
+            .put("grid", JSONArray(listOf(5, 5))).put("z_min", meshMatrix.minOf { r -> r.min() }).put("z_max", meshMatrix.maxOf { r -> r.max() }).put("probe_count", "5,5").put("algorithm", "bicubic"))
         .put("heaters", JSONObject().put("extruder", JSONObject().put("min_temp", 0.0).put("max_temp", 250.0))
             .put("heater_bed", JSONObject().put("min_temp", 0.0).put("max_temp", 130.0)))
         .put("limits", JSONObject().put("x_min", 0.0).put("x_max", 235.0).put("y_min", 0.0).put("y_max", 235.0).put("z_min", 0.0).put("z_max", 250.0))
@@ -106,7 +134,8 @@ class FakeKlipper {
         fans.put(fan("controller_fan", "controller_fan", if (steppersOn || hotendTarget > 0 || bedTarget > 0) 1.0 else 0.0, true, "on while the motors or heaters are active, off 60 s after they stop").put("idle_timeout_s", 60.0))
         fun heater(cur: Double, tgt: Double, max: Double) = JSONObject().put("temperature", cur).put("target", tgt).put("power", 0.0).put("min_temp", 0.0).put("max_temp", max)
         return JSONObject().put("state", state).put("state_message", stateMessage)
-            .put("save_config_pending", savePending).put("save_config_pending_items", JSONArray(if (savePending) listOf("extruder") else emptyList<String>()))
+            .put("save_config_pending", savePending || unsavedProfiles.isNotEmpty())
+            .put("save_config_pending_items", JSONArray((if (savePending) listOf("extruder") else emptyList<String>()) + unsavedProfiles.sorted().map { "bed_mesh $it" }))
             .put("toolhead", JSONObject().put("position", JSONArray(listOf(x, y, z, e))).put("homed_axes", axes).put("max_velocity", maxVelocity).put("max_accel", maxAccel)
                 .put("square_corner_velocity", 5.0).put("minimum_cruise_ratio", 0.5)
                 .put("axis_minimum", JSONArray(listOf(0.0, 0.0, -3.0))).put("axis_maximum", JSONArray(listOf(235.0, 235.0, 250.0))))
@@ -115,20 +144,41 @@ class FakeKlipper {
             .put("heaters", JSONObject().put("extruder", heater(hotend, hotendTarget, 250.0).put("can_extrude", hotend >= 170).put("pressure_advance", pressureAdvance).put("pressure_advance_smooth_time", 0.04))
                 .put("heater_bed", heater(bed, bedTarget, 130.0)))
             .put("fans", fans)
-            .put("probe", JSONObject().put("present", true).put("type", "bltouch").put("x_offset", -44.0).put("y_offset", -5.0).put("z_offset", 1.71))
-            .put("bed_mesh", JSONObject().put("present", true).put("profile_name", if (meshLoaded) "default" else JSONObject.NULL).put("profiles", JSONArray(listOf("default")))
-                .put("mesh_min", JSONArray(listOf(30.0, 30.0))).put("mesh_max", JSONArray(listOf(190.0, 190.0))).put("grid", JSONArray(listOf(5, 5))).put("z_min", -0.21).put("z_max", 0.34))
+            .put("probe", JSONObject().put("present", true).put("type", "bltouch").put("x_offset", -44.0).put("y_offset", -5.0).put("z_offset", probeZOffset))
+            .put("bed_mesh", JSONObject().put("present", true).put("profile_name", meshProfile ?: JSONObject.NULL).put("profiles", JSONArray(meshProfiles.keys.sorted()))
+                .put("mesh_min", JSONArray(listOf(30.0, 30.0))).put("mesh_max", JSONArray(listOf(190.0, 190.0))).put("grid", JSONArray(listOf(5, 5)))
+                .put("z_min", if (meshLoaded) meshMatrix.minOf { r -> r.min() } else JSONObject.NULL).put("z_max", if (meshLoaded) meshMatrix.maxOf { r -> r.max() } else JSONObject.NULL))
+            .put("manual_probe", JSONObject().put("is_active", manualActive).put("z_position", if (manualActive) manualZ else JSONObject.NULL))
             .put("steppers_enabled", JSONObject().put("stepper_x", steppersOn).put("stepper_y", steppersOn).put("stepper_z", steppersOn).put("extruder", steppersOn))
             .put("settings", JSONObject().put("steppers", steppers).put("max_z_velocity", 5.0).put("max_z_accel", 100.0).put("config_file", "/fake/printer.cfg")
                 .put("pid", JSONObject().put("extruder", JSONObject().put("control", "pid").put("kp", 21.03).put("ki", 1.38).put("kd", 80.12))
                     .put("heater_bed", JSONObject().put("control", "pid").put("kp", 54.027).put("ki", 0.77).put("kd", 948.182)))
                 .put("run_current", JSONObject().put("tmc2209 stepper_x", 0.58).put("tmc2209 stepper_y", 0.58).put("tmc2209 stepper_z", 0.58).put("tmc2209 extruder", 0.65)))
             .put("errors", JSONArray())
-            .put("idle_timeout", JSONObject().put("state", if (lastMoveAt == 0L) "Idle" else "Ready").put("timeout_s", 600.0).put("printing_time", 0.0)
-                .put("idle_s", if (lastMoveAt == 0L) 0.0 else (System.currentTimeMillis() - lastMoveAt) / 1000.0).put("toolhead_busy", false))
+            .put("idle_timeout", JSONObject().put("state", if (busy) "Printing" else if (idleActive) "Ready" else "Idle").put("timeout_s", idleTimeoutS).put("printing_time", 0.0)
+                .put("idle_s", if (lastMoveAt == 0L) 0.0 else (System.currentTimeMillis() - lastMoveAt) / 1000.0).put("toolhead_busy", busy))
             .put("heater_max_duration_s", 3.0)
             .also { o -> lastEndstops?.let { o.put("endstops", it) } }
     }
+
+    /** What `klipper_link.mesh_json` returns: the matrix and klippy's interpolated height at each probe XY asked for. */
+    fun meshJson(points: List<Pair<Double, Double>>): JSONObject {
+        val name = meshProfile
+        val m = meshMatrix
+        val flat = m.flatMap { it.toList() }
+        val at = JSONArray()
+        if (name != null) for ((x, y) in points) at.put(JSONObject().put("x", x).put("y", y).put("z", interpolate(m, x, y)))
+        return JSONObject().put("present", true).put("profile_name", name ?: JSONObject.NULL).put("profiles", JSONArray(meshProfiles.keys.sorted()))
+            .put("saved", name != null && name !in unsavedProfiles)
+            .put("mesh_min", if (name != null) JSONArray(listOf(30.0, 30.0)) else JSONObject.NULL).put("mesh_max", if (name != null) JSONArray(listOf(190.0, 190.0)) else JSONObject.NULL)
+            .put("mesh_matrix", if (name != null) JSONArray(m.map { r -> JSONArray(r.toList()) }) else JSONArray())
+            .put("probed_matrix", if (name != null) JSONArray(m.map { r -> JSONArray(r.toList()) }) else JSONArray())
+            .put("grid", if (name != null) JSONArray(listOf(5, 5)) else JSONObject.NULL)
+            .put("z_min", if (name != null) flat.min() else JSONObject.NULL).put("z_max", if (name != null) flat.max() else JSONObject.NULL).put("at", at)
+    }
+
+    /** The bed itself, in the probe's bed XY: the stored default shape plus the unmapped tilt. Heights as klippy stores them (trigger minus z_offset). */
+    private fun bedHeight(px: Double, py: Double): Double = shape(px, py) + bedTilt * (px - 110.0) / 80.0
 
     @Volatile private var lastEndstops: JSONObject? = null
     /** What `klipper_link.endstops_json` returns. */
@@ -140,6 +190,17 @@ class FakeKlipper {
             .put("z_probe", probeState).put("z_probe_source", "probe.query_endstop").put("raw", "stepper_x:$sx stepper_y:open stepper_z:open").put("at", System.currentTimeMillis())
         lastEndstops = r
         return r
+    }
+
+    private fun idleWatch() {
+        while (true) {
+            Thread.sleep(200)
+            if (idleActive && !busy && state == "ready" && System.currentTimeMillis() - lastMoveAt > idleTimeoutS * 1000) {
+                // [idle_timeout]'s default gcode: TURN_OFF_HEATERS then M84 (the motors off, so nothing is homed any more)
+                hotendTarget = 0.0; bedTarget = 0.0; steppersOn = false; homed = false; idleActive = false; idleFired++
+                commandLog.add("(idle_timeout fired)")
+            }
+        }
     }
 
     private fun loop() {
@@ -174,14 +235,14 @@ class FakeKlipper {
                 emit(String.format(Locale.US, "// toolhead: X:%.6f Y:%.6f Z:%.6f E:0.000000", x, y, z))
             }
             "HELP" -> emit("// Available extended commands:")
-            "G28" -> { sleep(); lastMoveAt = System.currentTimeMillis(); x = 154.0; y = 115.0; z = 10.0; if (words.size == 1) { x = 0.0; y = 0.0 }; homed = true; steppersOn = true }
+            "G28" -> { sleep(); touch(); x = 154.0; y = 115.0; z = 10.0; if (words.size == 1) { x = 0.0; y = 0.0 }; homed = true; steppersOn = true }
             "G0", "G1" -> {
                 if (!homed) { emit("!! Must home axis first: ${fmt(x)} ${fmt(y)} ${fmt(z)} [${fmt(e)}]"); emit("ok"); return }
                 val nx = p('X')?.let { if (absolute) it else x + it } ?: x
                 val ny = p('Y')?.let { if (absolute) it else y + it } ?: y
                 val nz = p('Z')?.let { if (absolute) it else z + it } ?: z
                 if (nx < 0 || nx > 235 || ny < 0 || ny > 235 || nz < 0 || nz > 250) { emit("!! Move out of range: ${fmt(nx)} ${fmt(ny)} ${fmt(nz)} [${fmt(e)}]"); emit("ok"); return }
-                sleep(); lastMoveAt = System.currentTimeMillis(); x = nx; y = ny; z = nz
+                sleep(); touch(); x = nx; y = ny; z = nz
             }
             "G90" -> absolute = true
             "G91" -> absolute = false
@@ -190,9 +251,59 @@ class FakeKlipper {
             "BED_MESH_CALIBRATE" -> {
                 if (!homed) { emit("!! Must home axis first: ${fmt(x)} ${fmt(y)} ${fmt(z)} [${fmt(e)}]"); emit("ok"); return }
                 val ms = (kv("FAKE_MS")?.toDoubleOrNull() ?: 4000.0)
-                for (i in 1..4) { pause(ms / 4); emit("// probe at ${15 * i}.000,${15 * i}.000 is z=0.0${i}0000") }
-                meshLoaded = true
+                val name = kv("PROFILE") ?: "default"
+                meshProfile = null            // klippy clears the active mesh first: a mesh built part-way is never half used
+                busy = true
+                try { for (i in 1..4) { pause(ms / 4); emit("// probe at ${15 * i}.000,${15 * i}.000 is z=0.0${i}0000") } } finally { busy = false; touch() }
+                // heights as the bed really is now (tilt included), 5 x 5 probe points 30..190
+                val m = Array(5) { j -> DoubleArray(5) { i -> bedHeight(30.0 + 40.0 * i, 30.0 + 40.0 * j) } }
+                meshMatrix = m; meshProfiles[name] = m; meshProfile = name
+                unsavedProfiles.add(name)     // klippy keeps the new mesh in memory until SAVE_CONFIG writes it
+                emit("// Mesh Bed Leveling Complete")
             }
+            "PROBE" -> probeCmd(words, 1, false)
+            "PROBE_ACCURACY" -> probeCmd(words, (kv("SAMPLES")?.toDoubleOrNull() ?: 10.0).toInt().coerceIn(1, 100), true)
+            "QUERY_PROBE" -> emit("// probe: $probeState")
+            "BLTOUCH_DEBUG" -> {
+                when (kv("COMMAND")?.lowercase()) {
+                    "pin_down" -> pinDeployed = true
+                    "pin_up" -> pinDeployed = false
+                    "reset" -> { pinDeployed = false; probeState = "open" }
+                    else -> { emit("!! Invalid BLTOUCH_DEBUG command: ${kv("COMMAND")}"); emit("ok"); return }
+                }
+                emit("// Sending BLTOUCH_DEBUG COMMAND=${kv("COMMAND")}")
+            }
+            "PROBE_CALIBRATE" -> {
+                if (!homed) { emit("!! Must home axis first: ${fmt(x)} ${fmt(y)} ${fmt(z)} [${fmt(e)}]"); emit("ok"); return }
+                if (manualActive) { emit("!! Already in a manual Z probe. Use ABORT to abort it."); emit("ok"); return }
+                if (probeOnce(listOf(w), false)) {
+                    val tz = lastProbeNativeZ
+                    // klippy then moves the nozzle over the probed bed point and starts a manual probe there at the trigger height
+                    x += -44.0; y += -5.0; z = tz - originZ
+                    manualTriggerZ = tz; manualZ = tz; manualActive = true
+                    emit(String.format(Locale.US, "// Z position: ?????? --> %.3f <-- ??????", manualZ))
+                }
+            }
+            "TESTZ" -> {
+                if (!manualActive) { emit("!! Manual probe not in progress"); emit("ok"); return }
+                val arg = kv("Z")
+                val d = arg?.toDoubleOrNull() ?: when (arg) { "+" -> 0.1; "-" -> -0.1; "++" -> 1.0; "--" -> -1.0; else -> { emit("!! Error on 'TESTZ': missing Z"); emit("ok"); return } }
+                manualZ += d; z = manualZ - originZ; sleep()
+                emit(String.format(Locale.US, "// Z position: ?????? --> %.3f <-- ??????", manualZ))
+            }
+            "ACCEPT" -> {
+                if (!manualActive) { emit("!! Manual probe not in progress"); emit("ok"); return }
+                manualActive = false
+                val newOffset = manualTriggerZ - manualZ
+                acceptedZOffset = newOffset; savePending = true
+                emit(String.format(Locale.US, "// bltouch: z_offset: %.3f", newOffset)); emit("// The SAVE_CONFIG command will update the printer config file"); emit("// with the above and restart the printer.")
+            }
+            "ABORT" -> {
+                if (!manualActive) { emit("!! Manual probe not in progress"); emit("ok"); return }
+                manualActive = false
+            }
+            "SET_IDLE_TIMEOUT" -> { kv("TIMEOUT")?.toDoubleOrNull()?.let { idleTimeoutS = it } }
+            "FAKE_BED" -> { kv("TILT")?.toDoubleOrNull()?.let { bedTilt = it }; kv("NOISE")?.toDoubleOrNull()?.let { probeNoise = it }; kv("FAIL")?.toIntOrNull()?.let { probeFailures = it }; kv("MS")?.toLongOrNull()?.let { probeMs = it } }
             "PID_CALIBRATE" -> {
                 val ms = (kv("FAKE_MS")?.toDoubleOrNull() ?: 4000.0)
                 for (i in 1..4) { pause(ms / 4); emit("// sample:$i pwm:0.5 asymmetry:0.0 tolerance:n/a") }
@@ -214,6 +325,7 @@ class FakeKlipper {
             "QUERY_ENDSTOPS", "M119" -> { val r = endstopsJson(); emit(r.getString("raw")) }
             "FAKE_PENDING" -> savePending = true
             "FAKE_PROBE" -> probeState = kv("STATE") ?: "open"
+            "FAKE_PENDING_MESH" -> unsavedProfiles.add(kv("PROFILE") ?: "default")
             "FAKE_HOTEND_FAN" -> hotendFanPresent = (kv("PRESENT") ?: "1") != "0"
             "M104", "M109", "M140", "M190" -> {
                 val t = p('S') ?: 0.0
@@ -221,13 +333,22 @@ class FakeKlipper {
                 val max = if (hot) 250.0 else 130.0
                 if (t < 0 || t > max) { emit("!! Requested temperature (${fmt(t).trimEnd('0').trimEnd('.')}) out of range (0.0:$max)"); emit("ok"); return }
                 if (hot) { hotendTarget = t; hotend = t.coerceAtLeast(24.0) } else { bedTarget = t; bed = t.coerceAtLeast(24.0) }
+                touch()
             }
-            "BED_MESH_PROFILE" -> if (kv("LOAD") != null) meshLoaded = true else if (kv("REMOVE") != null) {} else {}
-            "BED_MESH_CLEAR" -> meshLoaded = false
+            "BED_MESH_PROFILE" -> {
+                val load = kv("LOAD"); val save = kv("SAVE"); val remove = kv("REMOVE")
+                when {
+                    load != null -> { val m = meshProfiles[load]; if (m == null) { emit("!! bed_mesh: Unknown profile [$load]"); emit("ok"); return }; meshMatrix = m; meshProfile = load }
+                    save != null -> { if (meshProfile == null) { emit("!! Unable to save to profile [$save]: no mesh is loaded"); emit("ok"); return }; meshProfiles[save] = meshMatrix; unsavedProfiles.add(save); meshProfile = save }
+                    remove != null -> { if (meshProfiles.remove(remove) == null) { emit("!! bed_mesh: Unknown profile [$remove]"); emit("ok"); return }; unsavedProfiles.add(remove); if (meshProfile == remove) meshProfile = null }
+                    else -> { emit("!! Invalid syntax"); emit("ok"); return }
+                }
+            }
+            "BED_MESH_CLEAR" -> meshProfile = null
             "SAVE_CONFIG" -> {
                 saveConfigCount++
-                if (!savePending) { emit("ok"); return }      // klippy: nothing pending, nothing written, no restart
-                savePending = false; emit("ok"); firmwareRestart(); emit("// Klipper state: Disconnect"); emit("// Klipper state: Ready"); return
+                if (!savePending && unsavedProfiles.isEmpty()) { emit("ok"); return }      // klippy: nothing pending, nothing written, no restart
+                savePending = false; unsavedProfiles.clear(); acceptedZOffset?.let { probeZOffset = it; acceptedZOffset = null }; emit("ok"); firmwareRestart(); emit("// Klipper state: Disconnect"); emit("// Klipper state: Ready"); return
             }
             "RESTART", "FIRMWARE_RESTART" -> { firmwareRestart(); emit("ok"); emit("// Klipper state: Disconnect"); emit("// Klipper state: Ready"); return }
             "M112", "EMERGENCY_STOP" -> { shutdown("Shutdown due to M112 command"); emit("ok"); return }
@@ -237,6 +358,43 @@ class FakeKlipper {
         emit("ok")
     }
 
+    @Volatile private var lastProbeNativeZ = 0.0
+    private val lastProbeReadings = ArrayList<Double>()
+
+    /** One probe at the current nozzle XY (probe XY = nozzle + offsets): the reply lines klippy prints. False when it failed (the error is emitted). */
+    private fun probeOnce(words: List<String>, quietResult: Boolean): Boolean {
+        if (!homed) { emit("!! Must home axis first: ${fmt(x)} ${fmt(y)} ${fmt(z)} [${fmt(e)}]"); return false }
+        if (probeFailures > 0) { probeFailures--; emit("!! Probe triggered prior to movement"); return false }
+        val px = x - 44.0; val py = y - 5.0
+        val nativeZ = z + originZ
+        val k = probeCount++
+        val trig = probeZOffset + bedHeight(px, py) + probeNoise * ((k % 3) - 1)
+        if (nativeZ < trig) { emit("!! Probe triggered prior to movement"); return false }
+        sleep(); if (probeMs > 0) Thread.sleep(probeMs)
+        lastProbeNativeZ = trig; z = trig - originZ; touch()
+        lastProbeReadings.add(trig)
+        emit(String.format(Locale.US, "// probe: at %.3f,%.3f bed will contact at z=%.6f", x, y, trig - probeZOffset))   // klippy prints the bed height (trigger minus z_offset), not the trigger height
+        return true
+    }
+
+    private fun probeCmd(words: List<String>, samples: Int, accuracy: Boolean) {
+        busy = true
+        try {
+            lastProbeReadings.clear()
+            val startZ = z
+            for (i in 1..samples) {
+                if (!probeOnce(words, false)) return
+                if (i < samples) z = startZ         // klippy lifts between samples
+            }
+            if (accuracy) {
+                val v = lastProbeReadings.map { it - probeZOffset }.sorted(); val mean = v.average()
+                val median = if (v.size % 2 == 1) v[v.size / 2] else (v[v.size / 2 - 1] + v[v.size / 2]) / 2
+                val sd = Math.sqrt(v.sumOf { (it - mean) * (it - mean) } / maxOf(1, v.size - 1))
+                emit(String.format(Locale.US, "// probe accuracy results: maximum %.6f, minimum %.6f, range %.6f, average %.6f, median %.6f, standard deviation %.6f", v.last(), v.first(), v.last() - v.first(), mean, median, sd))
+            } else emit(String.format(Locale.US, "// Result: at %.3f,%.3f estimate contact at z=%.6f", x + 0.0, y + 0.0, lastProbeNativeZ - probeZOffset))
+        } finally { busy = false }
+    }
+
     private fun tempLine(ok: Boolean) = String.format(Locale.US, "%sB:%.1f /%.1f T0:%.1f /%.1f", if (ok) "ok " else "", bed, bedTarget, hotend, hotendTarget)
     private fun fmt(v: Double) = String.format(Locale.US, "%.3f", v)
     private fun sleep() { val d = FakeMarlin.shared.lineDelayMs; if (d > 0) Thread.sleep(d) }
@@ -244,6 +402,18 @@ class FakeKlipper {
     private fun pause(ms: Double) { val t = (ms / maxOf(0.01, FakeMarlin.shared.timeScale)).toLong(); if (t > 0) Thread.sleep(t) }
 
     companion object {
+        /** The stored bed shape in the probe's bed XY (5 x 5 points, 30..190 mm): -0.21 at the front left to 0.34 at the back right. */
+        fun shape(px: Double, py: Double): Double {
+            val i = ((px - 30.0) / 40.0).coerceIn(0.0, 4.0); val j = ((py - 30.0) / 40.0).coerceIn(0.0, 4.0)
+            return -0.21 + 0.55 * (i + j) / 8.0
+        }
+        fun defaultMatrix(): Array<DoubleArray> = Array(5) { j -> DoubleArray(5) { i -> shape(30.0 + 40.0 * i, 30.0 + 40.0 * j) } }
+        /** Bilinear height of [m] (rows = Y, columns = X, probe XY 30..190) at a probe bed position. */
+        fun interpolate(m: Array<DoubleArray>, px: Double, py: Double): Double {
+            val fi = ((px - 30.0) / 40.0).coerceIn(0.0, 4.0); val fj = ((py - 30.0) / 40.0).coerceIn(0.0, 4.0)
+            val i0 = minOf(fi.toInt(), 3); val j0 = minOf(fj.toInt(), 3); val a = fi - i0; val b = fj - j0
+            return m[j0][i0] * (1 - a) * (1 - b) + m[j0][i0 + 1] * a * (1 - b) + m[j0 + 1][i0] * (1 - a) * b + m[j0 + 1][i0 + 1] * a * b
+        }
         const val VERSION = "v0.12.0-fake-0-gabcdef"
         val REPORTS = setOf("M105", "M114", "M115", "STATUS", "GET_POSITION")
         val shared: FakeKlipper by lazy { FakeKlipper() }
@@ -276,9 +446,11 @@ class FakeKlipperConnection(private val k: FakeKlipper = FakeKlipper.shared) : P
     override fun klipperProfile(): JSONObject = k.profileJson()
     override fun klipperStatus(): JSONObject = k.statusJson()
     override fun klipperEndstops(): JSONObject = k.endstopsJson()
+    override fun klipperMesh(points: List<Pair<Double, Double>>): JSONObject = k.meshJson(points)
     override fun info(): Map<String, Any?> = mapOf("backend" to kind, "open" to isOpen, "sim_state" to k.state, "sim_homed" to k.homed,
         "sim_x" to k.x, "sim_y" to k.y, "sim_z" to k.z, "sim_fan" to k.fan, "sim_steppers_on" to k.steppersOn, "sim_origin_z" to k.originZ,
         "sim_max_accel" to k.maxAccel, "sim_max_velocity" to k.maxVelocity, "sim_pressure_advance" to k.pressureAdvance, "sim_e_rotation" to k.eRotation,
         "sim_save_pending" to k.savePending, "sim_save_config_count" to k.saveConfigCount, "sim_hotend_target" to k.hotendTarget, "sim_bed_target" to k.bedTarget,
-        "sim_lines_processed" to k.linesProcessed)
+        "sim_lines_processed" to k.linesProcessed, "sim_idle_fired" to k.idleFired, "sim_idle_timeout" to k.idleTimeoutS, "sim_probe_count" to k.probeCount,
+        "sim_mesh_profile" to k.meshProfile, "sim_manual_probe" to k.manualActive)
 }

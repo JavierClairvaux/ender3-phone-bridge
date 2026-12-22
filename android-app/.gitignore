@@ -9,3 +9,6 @@ tools/telegram_config.local.json
 evidence/
 .kotlin/
 __pycache__/
+
+# the CH340 driver has one source, legacy/ch340_serial.py; the build copies it (never commit a copy here)
+app/src/main/python/ch340_serial.py

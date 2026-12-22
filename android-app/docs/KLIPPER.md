@@ -124,12 +124,24 @@ Operations, `hold_temperature`, `wait_for`, notifications, disconnect notices an
 * **`hold_temperature`** re-sends targets with `M104`/`M140` through the batch 1 sender (`HeatMotionTools.applyTargets`), with the same limits (`max_temp` minus 10 C) and the hotend-fan refusal as `set_temperature`.
 * **Tests.** `fake-klipper` has `G4`, `BED_MESH_CALIBRATE`, `PID_CALIBRATE`, `FAKE_SLOW MS=`, and `/api/sim/error` kinds `drop_targets` and `klippy_restart`. `sim-klipper` (real klippy against a fake MCU) never heats: it is the heating-timeout test, and its long command is `["G4 P3000", "M400"]`. Shared checks: `tools/e2e_batch2.py`.
 
+## MCP on Klipper (batch 3)
+
+The probe, paper test, offsets, leveling and mesh tools answer in the same shapes as on Marlin (`server/mcp/ProbeTools.kt`, the firmware part behind `MachineBackend`: `logicalZOffset()`, `mesh()`, `manualProbe()`, `pendingConfig()`). Every reading carries the native Z (what klippy prints) and the logical Z (what G-code uses: native minus the `SET_GCODE_OFFSET` shift).
+
+* **Probe.** `probe_point` moves the nozzle to probe XY minus the probe's x/y offset, then `PROBE` (one reading) or `PROBE_ACCURACY SAMPLES=n` (klippy's range, average, median and deviation come back as `firmware_stats`). `probe_five_point` is five of those, compared with klippy's own mesh interpolation at each point (`klipper_link.mesh_json`, in-process, no console parsing). klippy `e6c3e65` prints `probe: at X,Y bed will contact at z=` for every sample (and `Result: at X,Y estimate contact at z=` for `PROBE`): that z is the **bed height** (nozzle height at the trigger minus the z_offset), so a well-calibrated printer reads about 0, and the mesh holds the same kind of value. `PROBE` is on the slow list; a probing tool returns a running operation after `wait_s`.
+* **Mesh.** `BED_MESH_CALIBRATE` needs homed axes, clears the active mesh first, probes the grid and keeps the new mesh in klippy's memory only; it ends with `save_profile`, so `bed_mesh <name>` is in the pending list until `SAVE_CONFIG`. `mesh_get` reports `saved`, `save_config_pending` and the pending items. Klipper mesh values are absolute heights (trigger minus z_offset), unlike Marlin's, which are relative. `SAVE_CONFIG` writes the mesh, restarts klippy and cuts the heaters (`save_settings` with `confirm`). A 25-point run took 57 s on the real printer.
+* **Paper test.** `probe_calibrate`: `PROBE_CALIBRATE`, `TESTZ`, `ACCEPT` or `ABORT` (the manual probe state is read from klippy). The new z_offset is pending until `save_settings`; `get_settings` keeps showing the old one until then. `paper_step` is the plain guarded move (both firmwares). `set_home_offset` is `SET_GCODE_OFFSET Z=` (this session only; its sign is the opposite of Marlin's `M206`; the result's `shift_away_from_bed_mm` is the same on both).
+* **No equivalent:** `probe_trigger_scan` (PROBE already prints the trigger), `mesh_set_point` (klippy has no per-point edit; `BED_MESH_OFFSET` shifts the whole mesh), `mesh_verify` (it checks Marlin's step counts). Each answers `supported: false` with an `alternative`.
+* **BLTouch.** klippy reads `open` both stowed and deployed and `TRIGGERED` only when the pin is pushed in (reset with `BLTOUCH_DEBUG COMMAND=reset`); Marlin reads `TRIGGERED` when stowed. `probe_status` explains which.
+* **Hold keep-alive.** `[idle_timeout]` (default 600 s) runs `TURN_OFF_HEATERS` and `M84` (un-homing the printer) after no motion, and a heater command counts as activity. `hold_temperature` therefore re-sends the same `M104`/`M140` every `idle_timeout / 4` (read live from klippy, at least 1 s) through `HeatMotionTools.applyTargets`, never while a firmware command blocks the link. They are counted as `keepalives`, are silent, and `resends` stays for real drops. "Soak done" says "N keep-alives".
+* **Tests.** `fake-klipper` has `PROBE`, `PROBE_ACCURACY`, `QUERY_PROBE`, `BLTOUCH_DEBUG`, `PROBE_CALIBRATE`/`TESTZ`/`ACCEPT`/`ABORT`, a bed shape with `FAKE_BED TILT= NOISE= FAIL= MS=`, mesh profiles, `SET_IDLE_TIMEOUT` and an idle watcher that really cuts the heaters and un-homes. `sim-klipper` has no probe in its config, so it only checks the unsupported answers and the in-process reads.
+
 ## Not done / next
 
 1. Run on a real Klipper board (flash Klipper, `SW_USB`/power rules as for Marlin), first with heaters off.
 2. Timing on the phone under a real print (the planner measured about 45x real time at 200 segments/s on the phone).
 3. USB reconnect after `FIRMWARE_RESTART` without a manual reconnect; an Android `hint` check on the real descriptor.
-4. Klipper-aware MCP tools for probing, mesh and tuning (batches 3 and 4); batch 1 is done (above).
+4. Klipper-aware MCP tools for tuning and the mesh rebuild (batch 4); batches 1 to 3 are done (above). Batch 3 has not been run on a real printer yet (see the smoke checks in the PROGRESS row).
 5. Licence: this repo is GPLv2, Klipper is GPLv3. Bundling klippy in a distributed APK needs a decision.
 
 ## TODO: editing and reloading `printer.cfg` without adb and an app restart

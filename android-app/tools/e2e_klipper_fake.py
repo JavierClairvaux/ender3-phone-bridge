@@ -405,6 +405,10 @@ async def main():
                                     job_file=args.file, adb=args.adb, telegram_configured=bool(tg.get("configured") and tg.get("enabled")))
         await e2e_batch2.run(env)
 
+        # ---- batch 3: probe, paper test, offsets, leveling, the mesh, and the hold keep-alive
+        import e2e_batch3
+        await e2e_batch3.run(env)
+
         connect("fake")
     ok = sum(results)
     print(f"{ok}/{len(results)} checks passed")

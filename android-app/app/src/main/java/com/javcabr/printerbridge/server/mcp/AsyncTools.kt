@@ -41,7 +41,7 @@ object AsyncTools : ToolGroup {
                 "re-sends a target that dropped (M104/M140), and counts `minutes` only while the heaters are at temperature. Returns at once with a job_id: poll get_operation or wait for the Telegram message. " +
                 "Telegram: a message when the soak is done (\"Soak done: 15 min at bed 60 / nozzle 140 C, nozzle 140.0, bed 60.1, 0 target re-sends. Heaters are still on.\") and on trouble (a target had to be re-sent, the heater did not reach its target within `heat_timeout_min` (default 10), the printer halted, the link was lost), " +
                 "unless `notify: false` or the app setting `notify_on_soak` is off. The heaters stay on after the soak until you say otherwise (cooldown or set_temperature 0); cancel_operation switches them off. " +
-                "The hold does not block anything: moves, fans, probing and the rest keep working while it runs. A heater command from anyone else (set_temperature, cooldown, M104/M140/M109/M190, SET_HEATER_TEMPERATURE) ends the hold for that heater (state cancelled, reason says which command; the heaters stay as that command left them, a Telegram message says so), so you can turn a target up and down freely; only a target that vanishes by itself is re-sent. A print job starting also ends it. On Klipper note that [idle_timeout] (default 600 s, TURN_OFF_HEATERS then M84) switches heaters off after that long without movement; the loop re-sends the target and says so.",
+                "The hold does not block anything: moves, fans, probing and the rest keep working while it runs. A heater command from anyone else (set_temperature, cooldown, M104/M140/M109/M190, SET_HEATER_TEMPERATURE) ends the hold for that heater (state cancelled, reason says which command; the heaters stay as that command left them, a Telegram message says so), so you can turn a target up and down freely; only a target that vanishes by itself is re-sent. A print job starting also ends it. On Klipper [idle_timeout] (default 600 s, TURN_OFF_HEATERS then M84, which also un-homes the printer) would cut a long soak without movement, so the hold sends a silent keep-alive (the same M104/M140 targets, which klippy counts as activity) every idle_timeout / 4, read live; the result counts them as `keepalives` (separately from `resends`, which are real drops).",
             Schema.obj("hotend" to Schema.num("Nozzle target in C"), "bed" to Schema.num("Bed target in C"),
                 "minutes" to Schema.num("Hold time at temperature in minutes (0 = until reached; at most 1440)"),
                 "notify" to Schema.bool("Telegram message when done and on trouble (default true)"),
@@ -178,7 +178,8 @@ object AsyncTools : ToolGroup {
         val warnings = ArrayList<String>(); applied.optJSONArray("warnings")?.let { w -> for (i in 0 until w.length()) warnings.add(w.getString(i)) }
         val cutoff = ctl.heaterCutoffJson()
         cutoff.optJSONObject("idle_timeout")?.takeIf { it.optString("state") == "Ready" || it.optString("state") == "Printing" }?.let {
-            warnings.add("klippy's [idle_timeout] (${f0(it.optDouble("timeout_s"))} s, default gcode TURN_OFF_HEATERS then M84) can switch the heaters off during a long hold without movement: ${it.optString("note")}. The hold re-sends the targets if it does.")
+            warnings.add("klippy's [idle_timeout] (${f0(it.optDouble("timeout_s"))} s, default gcode TURN_OFF_HEATERS then M84) would switch the heaters off and disable the motors (so the printer is un-homed) during a long hold without movement: ${it.optString("note")}. " +
+                "The hold prevents it: every idle_timeout / 4 (${f0(it.optDouble("timeout_s") / 4)} s now) it silently re-sends the same M104/M140 targets, which klippy counts as activity (`keepalives` in the result). A heater command or movement from anyone else also restarts the idle countdown.")
         }
         op.token.progress = JSONObject().put("phase", "heating").put("hotend_target", hot ?: JSONObject.NULL).put("bed_target", bed ?: JSONObject.NULL).put("minutes", minutes)
         Thread({
@@ -200,6 +201,8 @@ object AsyncTools : ToolGroup {
         val soakS = minutes * 60.0
         var inBandS = 0.0; var heatingS = 0.0
         var resends = 0; var reheats = 0; var problems = 0
+        var keepalives = 0
+        var nextKeepAlive = Long.MAX_VALUE        // Klipper only: armed from the live [idle_timeout] below
         var soaking = false
         var last = System.currentTimeMillis()
         var stale = 0
@@ -211,7 +214,7 @@ object AsyncTools : ToolGroup {
             if (notify && problems++ < 3) ctx.notify("soak_trouble", "[Printer Bridge] Soak trouble: $text. Elapsed ${LinkNotices.dur(elapsed())}; ${temps()} (targets ${what.ifEmpty { "none" }} C). $heatersLine")
         }
         fun end(state: String, error: String?, text: String?, extra: JSONObject = JSONObject(), reason: String? = error) {
-            val result = JSONObject().put("held_s", Math.round(inBandS)).put("elapsed_s", elapsed()).put("resends", resends).put("reheats", reheats)
+            val result = JSONObject().put("held_s", Math.round(inBandS)).put("elapsed_s", elapsed()).put("resends", resends).put("keepalives", keepalives).put("reheats", reheats)
                 .put("hotend", ctl.hotend ?: JSONObject.NULL).put("bed", ctl.bed ?: JSONObject.NULL).put("hotend_target", ctl.hotendTarget ?: JSONObject.NULL).put("bed_target", ctl.bedTarget ?: JSONObject.NULL)
                 .put("heaters_left_on", state == "done")
             for (k in extra.keys()) result.put(k, extra.get(k))
@@ -266,6 +269,24 @@ object AsyncTools : ToolGroup {
                 resends++
                 trouble("target re-sent (${dropped.joinToString(", ")})" + if (idleCut) "; klippy's idle timeout probably switched the heaters off" else "")
             }
+            // --- Klipper keep-alive: klippy counts a heater command as activity, so re-sending the same targets every idle_timeout / 4 keeps [idle_timeout]
+            // (TURN_OFF_HEATERS + M84, which also un-homes the printer) from ever firing during a soak. Silent: no message, not a re-send, and only through the
+            // normal sender (limits, fan refusal, guards). Not while a firmware command blocks the link (handled above: nothing is sent then).
+            val kaMs = keepaliveMs(ctl)
+            if (kaMs == null) nextKeepAlive = Long.MAX_VALUE
+            else {
+                val nowKa = System.currentTimeMillis()
+                if (dropped.isNotEmpty()) nextKeepAlive = nowKa + kaMs        // the re-send above already counted as activity
+                else if (nextKeepAlive == Long.MAX_VALUE || nextKeepAlive > nowKa + kaMs) nextKeepAlive = nowKa + kaMs   // first tick, or the timeout was shortened
+                else if (nowKa >= nextKeepAlive) {
+                    val ka = JSONObject(); hot?.let { ka.put("hotend", it) }; bed?.let { ka.put("bed", it) }
+                    val r = HeatMotionTools.applyTargets(ctx, ka)
+                    if (!r.optBoolean("ok")) { val m = "a keep-alive could not be sent: ${r.optString("error", r.optString("reason"))}"; trouble(m); end("failed", m, null); return }
+                    seenHot = ctl.hotendCmdSeq; seenBed = ctl.bedCmdSeq
+                    keepalives++
+                    nextKeepAlive = System.currentTimeMillis() + kaMs
+                }
+            }
             // --- at temperature?
             val tol = if (soaking) STAY_C else BAND_C
             val inBand = (hot == null || (ctl.hotend ?: -99.0) >= hot - tol) && (bed == null || (ctl.bed ?: -99.0) >= bed - tol)
@@ -274,25 +295,34 @@ object AsyncTools : ToolGroup {
             else { if (soaking) { soaking = false; reheats++ }; heatingS += dt }
             op.token.progress = JSONObject().put("phase", if (soaking) "soaking" else "heating").put("hotend", ctl.hotend ?: JSONObject.NULL).put("bed", ctl.bed ?: JSONObject.NULL)
                 .put("hotend_target", hot ?: JSONObject.NULL).put("bed_target", bed ?: JSONObject.NULL).put("minutes", minutes)
-                .put("held_s", Math.round(inBandS)).put("remaining_s", if (soaking) maxOf(0L, Math.round(soakS - inBandS)) else JSONObject.NULL).put("resends", resends).put("reheats", reheats)
+                .put("held_s", Math.round(inBandS)).put("remaining_s", if (soaking) maxOf(0L, Math.round(soakS - inBandS)) else JSONObject.NULL).put("resends", resends).put("keepalives", keepalives).put("reheats", reheats)
             if (!soaking && heatingS > heatTimeoutS) {
                 val m = "the heaters did not reach their targets within ${LinkNotices.dur(heatTimeoutS.toLong())} (${temps()})"
                 trouble(m); end("failed", m, null); return
             }
             if (soaking && inBandS >= soakS) {
-                if (notify) ctx.notify("soak_done", "[Printer Bridge] Soak done: ${fmtMin(minutes)} at $what C, ${temps()}, $resends target re-sends. Heaters are still on.")
+                if (notify) ctx.notify("soak_done", "[Printer Bridge] Soak done: ${fmtMin(minutes)} at $what C, ${temps()}, $resends target re-sends${if (keepalives > 0) ", $keepalives keep-alives" else ""}. Heaters are still on.")
                 end("done", null, null); return
             }
-            if (op.sleep(pollMs)) break
+            val untilKa = if (nextKeepAlive == Long.MAX_VALUE) pollMs else maxOf(250L, nextKeepAlive - System.currentTimeMillis())
+            if (op.sleep(minOf(pollMs, untilKa))) break
         }
         // woken up: cancelled by the caller, or ended by someone else (the link dropped, the printer halted)
         if (op.cancelRequested && op.state == "running") {
             FoundationTools.sendOne(ctx, "M104 S0"); FoundationTools.sendOne(ctx, "M140 S0")
-            reg.finish(op, "cancelled", JSONObject().put("held_s", Math.round(inBandS)).put("resends", resends).put("heaters_off", true), null, "cancelled by request: heaters switched off")
+            reg.finish(op, "cancelled", JSONObject().put("held_s", Math.round(inBandS)).put("resends", resends).put("keepalives", keepalives).put("heaters_off", true), null, "cancelled by request: heaters switched off")
         } else if (op.state == "failed") {
             // ended by someone else: the link dropped, the printer halted or klippy restarted. The heaters are not "still on": the board decides (see the link-lost message)
             trouble(op.reason ?: op.error ?: "the operation was stopped", "The firmware, not the app, decides what the heaters do now: see the link-lost message and check the printer.")
         }
+    }
+
+    /** Klipper: the keep-alive interval, idle_timeout / 4 read from klippy now (so SET_IDLE_TIMEOUT is followed), at least 1 s; null on Marlin (no idle timeout) or when klippy does not report one. */
+    private fun keepaliveMs(ctl: PrinterController): Long? {
+        if (ctl.profile?.isKlipper != true) return null
+        val t = (ctl.heaterCutoffJson().optJSONObject("idle_timeout")?.opt("timeout_s") as? Number)?.toDouble() ?: return null
+        if (t <= 0.0) return null
+        return maxOf(1000L, (t * 1000.0 / 4.0).toLong())
     }
 
     // ------------------------------------------------------------------ wait_for

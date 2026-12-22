@@ -89,6 +89,17 @@ class FakeMarlin {
     @Volatile var steppersOn = false
     /** The BLTouch pin: TRIGGERED while stowed (the printer's convention), open when deployed. */
     @Volatile var probeStowed = true
+    /** The bilinear mesh (5 x 5 over probe XY 30..190; rows = Y index j, columns = X index i): heights relative to the leveling base, as M503 lists them. */
+    @Volatile var mesh: Array<DoubleArray> = defaultMesh()
+    /** The real bed: an X tilt (mm across 80 mm) the stored mesh does not know about; probe scatter (mm); the number of G30 probes to fail ("Probing Failed"). */
+    @Volatile var bedTilt = 0.0
+    @Volatile var probeNoise = 0.0005
+    @Volatile var probeFailures = 0
+    /** Real milliseconds one G30 takes (FAKE_BED MS=). */
+    @Volatile var probeMs = 0L
+    /** What the firmware really adds on top of the mesh M503 lists (FAKE_BED MESH_SHIFT=): an uncorrected mesh, for mesh_verify. */
+    @Volatile var meshHiddenShift = 0.0
+    @Volatile var probeCount = 0
     val otherFans = IntArray(4)
     @Volatile var eepromWrites = 0
     private var eeprom: Map<String, Any>? = null
@@ -271,7 +282,35 @@ class FakeMarlin {
                 val end = System.currentTimeMillis() + ((param(words, 'S') ?: 3000.0) / timeScale).toLong()
                 var n = 0
                 while (System.currentTimeMillis() < end) { sleep(min(500L, end - System.currentTimeMillis())); emit("echo:busy: processing"); if (n++ % 2 == 0) emit("Bilinear Leveling Grid: probing point ${n / 2 + 1}") }
+                mesh = Array(5) { j -> DoubleArray(5) { i -> bedDev(30.0 + 40.0 * i, 30.0 + 40.0 * j) } }; meshHiddenShift = 0.0
                 levelingOn = true; emit("ok")
+            }
+            "G30" -> {
+                if (!skr) { emit("echo:Unknown command: \"$cmd\""); emit("ok"); return }
+                val px = param(words, 'X'); val py = param(words, 'Y')
+                if (px != null && py != null) { x = px + 44.0; y = py + 5.0 }
+                val bx = x - 44.0; val by = y - 5.0
+                sleep(lineDelayMs * 3); if (probeMs > 0) sleep(probeMs)
+                if (probeFailures > 0) { probeFailures--; emit("Error:Probing Failed"); emit("ok"); return }
+                val k = probeCount++
+                // the bed's native height under the probe: 3.3 (logical zero at the default home offset) plus how far the bed is from the base plane
+                val native = -DEFAULTS["m206z"]!! + bedDev(bx, by) + probeNoise * ((k % 3) - 1)
+                z = 5.0                                       // Marlin raises the probe after a point
+                emit("Bed X: ${fmt(bx)} Y: ${fmt(by)} Z: ${String.format(Locale.US, "%.3f", native)}"); emit("ok")
+            }
+            "M401" -> { probeStowed = false; emit("ok") }
+            "M402" -> { probeStowed = true; emit("ok") }
+            "M421" -> {
+                val i = param(words, 'I')?.toInt(); val j = param(words, 'J')?.toInt()
+                if (i == null || j == null || i !in 0..4 || j !in 0..4) { emit("echo:M421 required parameter missing or out of range"); emit("ok"); return }
+                val m = Array(5) { r -> mesh[r].copyOf() }
+                param(words, 'Z')?.let { m[j][i] = it }; param(words, 'Q')?.let { m[j][i] += it }
+                mesh = m; emit("ok")
+            }
+            "FAKE_BED" -> {
+                words.drop(1).forEach { w -> val k = w.substringBefore('=').uppercase(); val v = w.substringAfter('=', "").toDoubleOrNull() ?: return@forEach
+                    when (k) { "TILT" -> bedTilt = v; "NOISE" -> probeNoise = v; "FAIL" -> probeFailures = v.toInt(); "MESH_SHIFT" -> meshHiddenShift = v; "MS" -> probeMs = v.toLong() } }
+                emit("ok")
             }
             "M303" -> {
                 val end = System.currentTimeMillis() + ((param(words, 'S') ?: 3000.0) / timeScale).toLong()
@@ -311,7 +350,7 @@ class FakeMarlin {
             "M85" -> { m85TimeoutS = param(words, 'S') ?: 0.0; inactiveSimS = 0.0; emit("ok") }
             "M110" -> { param(words, 'N')?.let { lastN = it.toLong() }; emit("ok") }
             "M105" -> { if (reportDelayMs > 0) sleep(reportDelayMs); emit(tempLine(true)) }
-            "M114" -> { emit("X:${fmt(x)} Y:${fmt(y)} Z:${fmt(z)} E:${fmt(e)} Count X:${(x * 80).toLong()} Y:${(y * 80).toLong()} Z:${(z * 400).toLong()}"); emit("ok") }
+            "M114" -> { emit("X:${fmt(x)} Y:${fmt(y)} Z:${fmt(z)} E:${fmt(e)} Count X:${(x * 80).toLong()} Y:${(y * 80).toLong()} Z:${Math.round(nativeZ() * 400)}"); emit("ok") }
             "M115" -> {
                 if (marlin2 || skr) {
                     emit("FIRMWARE_NAME:Marlin bugfix-2.0.x (${if (skr) "Mar 11 2022 16:29:50" else "Oct 11 2022 14:32:21"}) SOURCE_CODE_URL:github.com/MarlinFirmware/Marlin PROTOCOL_VERSION:1.0 MACHINE_TYPE:Ender-3 EXTRUDER_COUNT:1 UUID:cede2a2f-41a2-4748-9b12-c55c62f367ff")
@@ -331,7 +370,8 @@ class FakeMarlin {
             }
             "M119" -> {
                 emit("Reporting endstop status"); emit("x_min: ${if (x <= 0) "TRIGGERED" else "open"}"); emit("y_min: ${if (y <= 0) "TRIGGERED" else "open"}"); emit("z_min: ${if (z <= 0) "TRIGGERED" else "open"}")
-                if (skr) emit("z_probe: ${if (probeStowed) "TRIGGERED" else "open"}")
+                // the BLTouch reads TRIGGERED while stowed, open when deployed and free, and TRIGGERED again when the deployed pin touches the bed
+                if (skr) emit("z_probe: ${if (probeStowed || nativeZ() <= -DEFAULTS["m206z"]!! + bedDev(x - 44.0, y - 5.0) - m851z) "TRIGGERED" else "open"}")
                 emit("ok")
             }
             "M211" -> {
@@ -346,7 +386,7 @@ class FakeMarlin {
                     "echo:Acceleration (units/s2): P<print_accel> R<retract_accel> T<travel_accel>", "echo:  M204 P${fmt(accelPrint)} R500.00 T${fmt(accelTravel)}",
                     "echo:Advanced: B<min_segment_time_us> S<min_feedrate> T<min_travel_feedrate> J<junc_dev>", "echo:  M205 B20000.00 S0.00 T0.00 J0.01",
                     "echo:Home offset:", "echo:  M206 X0.00 Y0.00 Z${fmt(m206z)}", "echo:; Auto Bed Leveling:", "echo:  M420 S${if (levelingOn) 1 else 0} Z0.00 ; Leveling ${if (levelingOn) "ON" else "OFF"}") +
-                    (0..4).flatMap { j -> (0..4).map { i -> "echo:  G29 W I$i J$j Z${String.format(Locale.US, "%.5f", 0.01 * (i - j))}" } } +
+                    (0..4).flatMap { j -> (0..4).map { i -> "echo:  G29 W I$i J$j Z${String.format(Locale.US, "%.5f", mesh[j][i])}" } } +
                     listOf("echo:Z probe offset:", "echo:  M851 X-44.00 Y-5.00 Z${fmt(m851z)}",
                         "echo:Hotend PID:", "echo:  M301 P${fmt(pidHotend[0])} I${fmt(pidHotend[1])} D${fmt(pidHotend[2])}", "echo:Bed PID:", "echo:  M304 P${fmt(pidBed[0])} I${fmt(pidBed[1])} D${fmt(pidBed[2])}",
                         "echo:Stepper motor currents:", "echo:  M906 X580 Y580 Z580", "echo:Linear Advance:", "echo:  M900 K${fmt(linAdvK)}")
@@ -356,6 +396,12 @@ class FakeMarlin {
             else -> { emit("echo:Unknown command: \"$cmd\""); emit("ok") }
         }
     }
+
+    /** The bed's height deviation (mm) at a probe bed XY: the stored-mesh shape plus the real tilt. */
+    private fun bedDev(px: Double, py: Double): Double = interpolate(defaultMesh(), px, py) + bedTilt * (px - 110.0) / 80.0
+
+    /** The nozzle's native Z (what the steppers count): logical minus the home offset, plus the mesh the firmware really applies while leveling is on. */
+    private fun nativeZ(): Double = z - m206z + (if (levelingOn) interpolate(mesh, x, y) + meshHiddenShift else 0.0)
 
     private fun waitFor(done: () -> Boolean) {
         var lastReport = 0L
@@ -374,6 +420,13 @@ class FakeMarlin {
     private fun sleep(ms: Long) { if (ms > 0) Thread.sleep(ms) }
 
     companion object {
+        fun defaultMesh(): Array<DoubleArray> = Array(5) { j -> DoubleArray(5) { i -> 0.01 * (i - j) } }
+        /** Bilinear height of [m] (rows = Y, columns = X, probe XY 30..190) at a bed position. */
+        fun interpolate(m: Array<DoubleArray>, px: Double, py: Double): Double {
+            val fi = ((px - 30.0) / 40.0).coerceIn(0.0, 4.0); val fj = ((py - 30.0) / 40.0).coerceIn(0.0, 4.0)
+            val i0 = minOf(fi.toInt(), 3); val j0 = minOf(fj.toInt(), 3); val a = fi - i0; val b = fj - j0
+            return m[j0][i0] * (1 - a) * (1 - b) + m[j0][i0 + 1] * a * (1 - b) + m[j0 + 1][i0] * (1 - a) * b + m[j0 + 1][i0 + 1] * a * b
+        }
         const val TAG = "PrinterBridge.fake"
         const val AMBIENT = 24.0
         val REPORTS = setOf("M105", "M114", "M115", "M119", "M503")

@@ -416,6 +416,14 @@ class KlipperHost:
             r["endstops"] = last
         return json.dumps(r, default=str)
 
+    def mesh_json(self, points_json="[]", timeout_s=5.0):
+        """The active bed mesh in full (matrix, bounds, saved profiles) and, for each [x, y] in `points_json`, klippy's own
+        interpolated height there (ZMesh.calc_z, in the coordinates the mesh was probed at: the probe's bed XY). In-process, no G-code."""
+        import json
+        pts = json.loads(points_json or "[]")
+        r = self._on_reactor(lambda p, ev: _collect_mesh(p, ev, pts), timeout_s, "mesh")
+        return json.dumps(r, default=str)
+
     def endstops_json(self, timeout_s=10.0):
         """Query every endstop (what QUERY_ENDSTOPS/M119 do) and the probe, in-process. Waits for klippy's G-code mutex, so
         it queues behind a running command (a G28) instead of interleaving with it."""
@@ -664,6 +672,15 @@ def _collect_status(p, eventtime):
                 "z_min": min(flat) if flat else None, "z_max": max(flat) if flat else None}
     out["bed_mesh"] = part("bed_mesh", mesh, {"present": False})
 
+    def manual_probe():
+        mp = p.lookup_object("manual_probe", None)
+        st = mp.get_status(eventtime) if mp is not None and hasattr(mp, "get_status") else None
+        if not st:
+            return {"is_active": False}
+        return {"is_active": bool(st.get("is_active")), "z_position": _num(st.get("z_position")),
+                "z_position_lower": _num(st.get("z_position_lower")), "z_position_upper": _num(st.get("z_position_upper"))}
+    out["manual_probe"] = part("manual_probe", manual_probe, {"is_active": False})
+
     out["steppers_enabled"] = part("stepper_enable", lambda: dict(p.lookup_object("stepper_enable").get_status(eventtime)["steppers"]), {})
 
     # ---- settings (what get_settings reports): steppers, velocity, PID, pressure advance, motor currents
@@ -697,6 +714,32 @@ def _collect_status(p, eventtime):
                        "config_file": part("config_file", lambda: p.get_start_args().get("config_file"))}
     out["errors"] = errors
     return out
+
+
+def _collect_mesh(p, eventtime, points):
+    """Runs on klippy's reactor thread. See KlipperHost.mesh_json."""
+    bm = p.lookup_object("bed_mesh", None)
+    if bm is None:
+        return {"present": False}
+    st = bm.get_status(eventtime)
+    name = st.get("profile_name") or None
+    saved = sorted((st.get("profiles") or {}).keys())
+    mm = [list(r) for r in (st.get("mesh_matrix") or [])]
+    pm = [list(r) for r in (st.get("probed_matrix") or [])]
+    flat = [v for row in mm for v in row]
+    res = {"present": True, "profile_name": name, "profiles": saved, "saved": bool(name and name in saved),
+           "mesh_min": list(st.get("mesh_min") or []) or None, "mesh_max": list(st.get("mesh_max") or []) or None,
+           "mesh_matrix": mm if flat else [], "probed_matrix": pm if any(pm) else [],
+           "grid": [len(mm[0]), len(mm)] if flat else None,
+           "z_min": min(flat) if flat else None, "z_max": max(flat) if flat else None, "at": []}
+    zmesh = getattr(bm, "z_mesh", None)
+    if zmesh is not None and flat:
+        for x, y in points:
+            try:
+                res["at"].append({"x": x, "y": y, "z": _num(zmesh.calc_z(float(x), float(y)))})
+            except Exception as e:  # noqa
+                res["at"].append({"x": x, "y": y, "z": None, "error": str(e)})
+    return res
 
 
 def _query_endstops(p, eventtime):

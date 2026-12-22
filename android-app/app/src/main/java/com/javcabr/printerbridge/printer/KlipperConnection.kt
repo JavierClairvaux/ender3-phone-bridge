@@ -116,6 +116,12 @@ class KlipperConnection(
 
     override fun klipperStatus(): JSONObject? = pyJson("status_json", 3.0)
     override fun klipperEndstops(): JSONObject? = pyJson("endstops_json", 10.0)
+    override fun klipperMesh(points: List<Pair<Double, Double>>): JSONObject? {
+        val h = host ?: return null
+        val pts = org.json.JSONArray().also { a -> points.forEach { a.put(org.json.JSONArray().put(it.first).put(it.second)) } }
+        return try { JSONObject(h.callAttr("mesh_json", pts.toString(), 5.0).toString()) }
+        catch (e: Exception) { JSONObject().put("error", "mesh_json failed: ${e.message}") }
+    }
 
     private fun pyJson(fn: String, timeoutS: Double): JSONObject? {
         val h = host ?: return null

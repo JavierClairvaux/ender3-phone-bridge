@@ -28,20 +28,20 @@ object HeatMotionTools : ToolGroup {
     private const val COLD_C = 50.0
 
     /** Aborts a tool with a result that is already shaped. */
-    private class Fail(val result: JSONObject) : Exception(result.optString("error", result.optString("reason")), null, false, false)
+    internal class Fail(val result: JSONObject) : Exception(result.optString("error", result.optString("reason")), null, false, false)
 
-    private fun fail(msg: String, refused: Boolean = false) = Fail(McpResults.failed(msg).also { if (refused) it.put("refused", true) })
-    private fun unsupported(reason: String, needs: String, alt: String?) = Fail(McpResults.unsupported(reason, needs, alt))
-    private fun guarded(f: () -> JSONObject): JSONObject = try { f() } catch (e: Fail) { e.result } catch (e: Exception) { McpResults.failed(e.message ?: e.javaClass.simpleName) }
+    internal fun fail(msg: String, refused: Boolean = false) = Fail(McpResults.failed(msg).also { if (refused) it.put("refused", true) })
+    internal fun unsupported(reason: String, needs: String, alt: String?) = Fail(McpResults.unsupported(reason, needs, alt))
+    internal fun guarded(f: () -> JSONObject): JSONObject = try { f() } catch (e: Fail) { e.result } catch (e: Exception) { McpResults.failed(e.message ?: e.javaClass.simpleName) }
 
-    private fun num(a: JSONObject, key: String): Double? {
+    internal fun num(a: JSONObject, key: String): Double? {
         if (!a.has(key) || a.isNull(key)) return null
         val v = try { a.getDouble(key) } catch (e: Exception) { throw fail("`$key` must be a number") }
         if (v.isNaN() || v.isInfinite()) throw fail("`$key` must be a finite number")
         return v
     }
-    private fun flag(a: JSONObject, key: String, default: Boolean) = if (a.has(key) && !a.isNull(key)) a.optBoolean(key, default) else default
-    private fun fmt(v: Double): String = String.format(Locale.US, "%.3f", v).trimEnd('0').trimEnd('.').ifEmpty { "0" }
+    internal fun flag(a: JSONObject, key: String, default: Boolean) = if (a.has(key) && !a.isNull(key)) a.optBoolean(key, default) else default
+    internal fun fmt(v: Double): String = String.format(Locale.US, "%.3f", v).trimEnd('0').trimEnd('.').ifEmpty { "0" }
 
     /** What `hold_temperature` uses to heat and to re-send a dropped target: [setTemperature] with its limits, fan refusal and gates, as a shaped result. */
     internal fun applyTargets(ctx: ToolContext, a: JSONObject): JSONObject = guarded { setTemperature(ctx, a) }
@@ -113,7 +113,7 @@ object HeatMotionTools : ToolGroup {
     // ------------------------------------------------------------------ shared helpers
 
     /** The profile of a connected printer; with [writes] also refuses what must not run now: halted, safety lock on, a print job, Klipper not ready. */
-    private fun gate(ctx: ToolContext, writes: Boolean = true): CapabilityProfile {
+    internal fun gate(ctx: ToolContext, writes: Boolean = true): CapabilityProfile {
         val ctl = ctx.ctl()
         val c = ctl.connection()
         val p = ctl.profile
@@ -122,7 +122,7 @@ object HeatMotionTools : ToolGroup {
         if (ctl.halted) throw fail(if (p.isKlipper) "the controller saw a Klipper fault: send FIRMWARE_RESTART with send_gcode (confirm: true), then reconnect through POST /api/connection" else "the printer is halted: power-cycle it and reconnect", true)
         if (!c.allowsMotion()) throw fail("real-printer safety lock is ON: heating, motion and settings changes are refused (only reports are sent); nothing was sent. Turn the lock off in the app's Settings for a hardware pass", true)
         if (ctl.jobActive) throw fail("refused: a print job is ${ctl.currentJobState}; heating, motion and settings changes would ruin it (use cancel first)", true)
-        ctl.operationRefusal("a heating, motion or settings change")?.let { throw Fail(McpResults.failed(it.message ?: "an operation is running").put("refused", true).put("operation", it.operation)) }
+        ctl.operationRefusal("this heating, motion, probing or settings request")?.let { throw Fail(McpResults.failed(it.message ?: "an operation is running").put("refused", true).put("operation", it.operation)) }
         if (p.isKlipper) {
             ctl.refreshKlipperProfile()
             if (p.klipperState != "ready") throw fail("klippy is not ready (state ${p.klipperState}: ${p.klipper?.optString("state_message")}): refused; send FIRMWARE_RESTART or RESTART with send_gcode (confirm: true) first", true)
@@ -130,10 +130,10 @@ object HeatMotionTools : ToolGroup {
         return p
     }
 
-    private fun machine(ctx: ToolContext): MachineBackend = ctx.ctl().machine ?: throw fail("no machine state yet: the printer is not connected")
+    internal fun machine(ctx: ToolContext): MachineBackend = ctx.ctl().machine ?: throw fail("no machine state yet: the printer is not connected")
 
     /** Send through every batch-0 gate; a refusal, an error or an unsupported answer aborts the tool with a shaped result. */
-    private fun run(ctx: ToolContext, cmd: String, confirm: Boolean = false): JSONObject {
+    internal fun run(ctx: ToolContext, cmd: String, confirm: Boolean = false): JSONObject {
         val r = FoundationTools.sendOne(ctx, cmd, confirm)
         if (r.optBoolean("ok")) return r
         if (r.has("supported")) throw Fail(r)
@@ -141,17 +141,17 @@ object HeatMotionTools : ToolGroup {
             .also { o -> if (r.optBoolean("refused")) o.put("refused", true); r.optJSONArray("reply")?.let { o.put("reply", it) } })
     }
 
-    private fun levelingLabel(ctl: PrinterController): Any = when (ctl.machine?.statusJson()?.optJSONObject("leveling")?.opt0("on") as? Boolean) {
+    internal fun levelingLabel(ctl: PrinterController): Any = when (ctl.machine?.statusJson()?.optJSONObject("leveling")?.opt0("on") as? Boolean) {
         true -> "on"; false -> "off"; null -> JSONObject.NULL
     }
 
-    private fun homedNow(ctl: PrinterController, m: MachineBackend): Boolean {
+    internal fun homedNow(ctl: PrinterController, m: MachineBackend): Boolean {
         m.refreshQuick()
         val axes = m.homedAxes()
         return if (axes != null) "xyz".all { it in axes } else ctl.homed
     }
 
-    private fun withState(ctx: ToolContext, data: JSONObject): JSONObject {
+    internal fun withState(ctx: ToolContext, data: JSONObject): JSONObject {
         val ctl = ctx.ctl()
         return data.put("position", ctl.posJson()).put("temps", try { ctl.checkTemps() } catch (e: Exception) { ctl.tempsJson() }).put("leveling", levelingLabel(ctl))
     }
@@ -233,7 +233,7 @@ object HeatMotionTools : ToolGroup {
     }
 
     /** One guarded move. Returns the data block (without the final position/temps); warnings are appended to [warnings]. */
-    private fun moveImpl(ctx: ToolContext, a: JSONObject, warnings: MutableList<String>): JSONObject {
+    internal fun moveImpl(ctx: ToolContext, a: JSONObject, warnings: MutableList<String>): JSONObject {
         val ctl = ctx.ctl()
         val x = num(a, "x"); val y = num(a, "y"); val z = num(a, "z"); val e = num(a, "e")
         if (x == null && y == null && z == null && e == null) throw fail("give at least one of x, y, z, e")

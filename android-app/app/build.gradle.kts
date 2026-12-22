@@ -107,6 +107,18 @@ val buildPythonExe: File = resolveOnPath(buildPythonCmd) ?: throw GradleExceptio
     "(for example `uv python install $pythonVersion`, which puts python$pythonVersion in ~/.local/bin) " +
     "or pass -PbuildPython=/path/to/python$pythonVersion.")
 
+// One source for the CH340 driver: legacy/ch340_serial.py at the repository root (the old command-line scripts import it).
+// Every build copies it over app/src/main/python/ch340_serial.py (git-ignored), so the app can never embed a stale or edited copy.
+val syncCh340 = tasks.register<Copy>("syncCh340") {
+    val source = rootDir.resolve("../legacy/ch340_serial.py")
+    from(source)
+    into(file("src/main/python"))
+    doFirst { require(source.isFile) { "legacy/ch340_serial.py (the one source of the CH340 driver) not found next to android-app/" } }
+}
+tasks.named("preBuild") { dependsOn(syncCh340) }
+// Chaquopy's source-merge tasks read src/main/python: they must run after the copy (Gradle refuses an undeclared dependency)
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("PythonSources") }.configureEach { dependsOn(syncCh340) }
+
 chaquopy {
     defaultConfig {
         version = pythonVersion

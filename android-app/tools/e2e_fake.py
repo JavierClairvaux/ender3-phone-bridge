@@ -663,6 +663,11 @@ async def main():
         rest("POST", "/api/sim/config", {"profile": "ender3", "time_scale": 20, "line_delay_ms": 5})
         await e2e_batch2.run(env)
 
+        # ---------------- batch 3: probe, paper test, offsets, leveling, the mesh (the SKR profile has the probe) ----------------
+        import e2e_batch3
+        await e2e_batch3.run(env)
+        rest("POST", "/api/sim/config", {"profile": "ender3", "time_scale": 20, "line_delay_ms": 5})
+
     with open(args.out + "_timeline.json", "w") as f:
         json.dump(timeline, f, indent=0)
     with open(args.out + "_results.json", "w") as f:

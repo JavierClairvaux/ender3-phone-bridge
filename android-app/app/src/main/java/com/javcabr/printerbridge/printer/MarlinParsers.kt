@@ -62,7 +62,13 @@ object MarlinParsers {
             .put("type", if (mesh.isNotEmpty()) "bilinear" else JSONObject.NULL))
         o.put("mesh", if (mesh.isEmpty()) JSONObject().put("loaded", false) else JSONObject().put("loaded", true)
             .put("grid", JSONArray(listOf(mesh.maxOf { it.first } + 1, mesh.maxOf { it.second } + 1)))
-            .put("points", mesh.size).put("z_min", mesh.minOf { it.third }).put("z_max", mesh.maxOf { it.third }))
+            .put("points", mesh.size).put("z_min", mesh.minOf { it.third }).put("z_max", mesh.maxOf { it.third })
+            .put("matrix", run {
+                val cols = mesh.maxOf { it.first } + 1; val rows = mesh.maxOf { it.second } + 1
+                val grid = Array(rows) { arrayOfNulls<Double>(cols) }
+                for ((i, j, z) in mesh) grid[j][i] = z
+                JSONArray(grid.map { r -> JSONArray(r.map { it ?: JSONObject.NULL }) })       // rows = Y index j, columns = X index i
+            }))
         o.put("motor_current", obj(first["M906"], 'X', 'Y', 'Z', 'E'))
         o.put("pressure_advance", JSONObject().put("advance", n(first["M900"]?.get('K'))))
         return o
