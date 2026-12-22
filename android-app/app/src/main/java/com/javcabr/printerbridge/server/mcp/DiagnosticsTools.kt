@@ -74,7 +74,7 @@ object DiagnosticsTools : ToolGroup {
         McpTool("connection",
             "The printer link. `action`: status (default; when the link is down, a plain reason and what the person should check), connect (open the configured backend), disconnect, reset_board (`confirm: true`): " +
                 "on a CH340 board (the stock Ender 3) a DTR pulse reboots it; on a native-USB Marlin board (the SKR) M997, when the firmware has it (else supported:false: power-cycle it); on Klipper FIRMWARE_RESTART, then the app reconnects. " +
-                "A reboot loses the homing and switches the heaters off. disconnect and reset_board are refused during a print job; reset_board also with the safety lock on.",
+                "A reboot loses the homing and switches the heaters off. disconnect and reset_board are refused during a print job; reset_board also with the safety lock on and while an operation, hold or wait runs (like restore_settings and reboot_board).",
             Schema.obj("action" to Schema.str("status (default), connect, disconnect or reset_board"), "confirm" to Schema.bool("reset_board: required"))) { a -> guarded { connection(ctx, a) } },
         McpTool("get_config",
             "The app's settings (allow-listed): backend, listeners, safety lock, temperature limits, polling, notifications, pause/park, TLS and access settings, and for each whether set_config may change it. " +
@@ -573,6 +573,9 @@ object DiagnosticsTools : ToolGroup {
         if (!confirm) throw fail("reset_board reboots the printer's controller: the heaters go off and the homing is lost. Repeat with confirm: true", true)
         if (ctl.jobActive) throw fail("refused: a print job is ${ctl.currentJobState}; cancel it first", true)
         ctl.operationRefusal("reset_board")?.let { throw Fail(McpResults.failed(it.message ?: "an operation is running").put("refused", true).put("operation", it.operation)) }
+        // the same rule as restore_settings / reboot_board (FirmwareTools.writeGate): a hold would re-send its target after the reset and heat again
+        val busy = ctl.operations.running().filter { it.kind != "timer" }
+        if (busy.isNotEmpty()) throw fail("refused: ${busy.joinToString { "${it.title} (operation ${it.id})" }} is running and reset_board would cut it off; cancel_operation first", true)
         DiagLog.record("W", "connection", "reset_board requested over MCP (${c.kind}, ${if (p.isKlipper) "klipper" else "marlin"})")
         if (p.isKlipper) {
             val r = FoundationTools.sendOne(ctx, "FIRMWARE_RESTART", confirm = true)
