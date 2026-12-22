@@ -666,6 +666,11 @@ async def main():
         # ---------------- batch 3: probe, paper test, offsets, leveling, the mesh (the SKR profile has the probe) ----------------
         import e2e_batch3
         await e2e_batch3.run(env)
+
+        # ---------------- batch 5: print safety, files, monitoring (switches to the SKR profile for the probe and back) ----------------
+        import e2e_batch5
+        rest("POST", "/api/sim/config", {"profile": "ender3", "time_scale": 20, "line_delay_ms": 5})
+        await e2e_batch5.run(env)
         rest("POST", "/api/sim/config", {"profile": "ender3", "time_scale": 20, "line_delay_ms": 5})
 
     with open(args.out + "_timeline.json", "w") as f:

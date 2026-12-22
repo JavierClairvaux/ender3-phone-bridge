@@ -36,6 +36,9 @@ class FakeKlipper {
     @Volatile var probeFailures = 0
     /** Real milliseconds one probe takes (FAKE_BED MS=): a test can watch a long probing command run. */
     @Volatile var probeMs = 0L
+    /** Batch 5: the whole bed raised (+) or lowered by this many mm since the mesh was made (FAKE_BED SHIFT=): a stale mesh. One-shot failure of the next M110 write. */
+    @Volatile var bedShift = 0.0
+    @Volatile var failNextM110Write = false
     /** BLTouch pin: BLTOUCH_DEBUG COMMAND=pin_down / pin_up. */
     @Volatile var pinDeployed = false
     /** PROBE_CALIBRATE ... ACCEPT/ABORT (klippy's manual_probe): the trigger height found, the z_offset the config had, and where the nozzle is (native Z). */
@@ -96,6 +99,7 @@ class FakeKlipper {
         "drop_targets" -> { hotendTarget = 0.0; bedTarget = 0.0 }       // what [idle_timeout] or a person at the printer does: no fault
         "slow_reports" -> { reportDelayMs = 700L }                      // temperature reports answer slowly (a degraded link)
         "fast_reports" -> { reportDelayMs = 0L }
+        "write_fail_once" -> { failNextM110Write = true }
         "klippy_restart" -> { firmwareRestart(); emit("// Klipper state: Disconnect"); emit("// Klipper state: Ready") }   // klippy restarted by something else
         "shutdown", "thermal_runaway", "mintemp" -> shutdown("Heater extruder not heating at expected rate")
         else -> shutdown("Lost communication with MCU 'mcu'")
@@ -178,7 +182,7 @@ class FakeKlipper {
     }
 
     /** The bed itself, in the probe's bed XY: the stored default shape plus the unmapped tilt. Heights as klippy stores them (trigger minus z_offset). */
-    private fun bedHeight(px: Double, py: Double): Double = shape(px, py) + bedTilt * (px - 110.0) / 80.0
+    private fun bedHeight(px: Double, py: Double): Double = shape(px, py) + bedTilt * (px - 110.0) / 80.0 + bedShift
 
     @Volatile private var lastEndstops: JSONObject? = null
     /** What `klipper_link.endstops_json` returns. */
@@ -303,7 +307,7 @@ class FakeKlipper {
                 manualActive = false
             }
             "SET_IDLE_TIMEOUT" -> { kv("TIMEOUT")?.toDoubleOrNull()?.let { idleTimeoutS = it } }
-            "FAKE_BED" -> { kv("TILT")?.toDoubleOrNull()?.let { bedTilt = it }; kv("NOISE")?.toDoubleOrNull()?.let { probeNoise = it }; kv("FAIL")?.toIntOrNull()?.let { probeFailures = it }; kv("MS")?.toLongOrNull()?.let { probeMs = it } }
+            "FAKE_BED" -> { kv("TILT")?.toDoubleOrNull()?.let { bedTilt = it }; kv("NOISE")?.toDoubleOrNull()?.let { probeNoise = it }; kv("FAIL")?.toIntOrNull()?.let { probeFailures = it }; kv("MS")?.toLongOrNull()?.let { probeMs = it }; kv("SHIFT")?.toDoubleOrNull()?.let { bedShift = it } }
             "PID_CALIBRATE" -> {
                 val ms = (kv("FAKE_MS")?.toDoubleOrNull() ?: 4000.0)
                 for (i in 1..4) { pause(ms / 4); emit("// sample:$i pwm:0.5 asymmetry:0.0 tolerance:n/a") }
@@ -324,7 +328,8 @@ class FakeKlipper {
             "SET_EXTRUDER_ROTATION_DISTANCE" -> { kv("DISTANCE")?.toDoubleOrNull()?.let { eRotation = it } }
             "QUERY_ENDSTOPS", "M119" -> { val r = endstopsJson(); emit(r.getString("raw")) }
             "FAKE_PENDING" -> savePending = true
-            "FAKE_PROBE" -> probeState = kv("STATE") ?: "open"
+            "FAKE_PROBE" -> { kv("Z_OFFSET")?.toDoubleOrNull()?.let { probeZOffset = it }; if (kv("STATE") != null || kv("Z_OFFSET") == null) probeState = kv("STATE") ?: "open" }
+            "TURN_OFF_HEATERS" -> { hotendTarget = 0.0; bedTarget = 0.0; hotend = 24.0; bed = 24.0 }
             "FAKE_PENDING_MESH" -> unsavedProfiles.add(kv("PROFILE") ?: "default")
             "FAKE_HOTEND_FAN" -> hotendFanPresent = (kv("PRESENT") ?: "1") != "0"
             "M104", "M109", "M140", "M190" -> {
@@ -432,7 +437,9 @@ class FakeKlipperConnection(private val k: FakeKlipper = FakeKlipper.shared) : P
     override fun close() { isOpen = false; k.detach() }
     override fun writeLine(line: String) {
         if (simulatedDisconnect) throw java.io.IOException("USB device lost (simulated disconnect)")
-        if (!isOpen) throw java.io.IOException("not open"); linesWritten++; k.feed(line)
+        if (!isOpen) throw java.io.IOException("not open")
+        if (k.failNextM110Write && line.startsWith("M110")) { k.failNextM110Write = false; throw java.io.IOException("write failed: simulated (-1 of ${line.length + 1} bytes)") }
+        linesWritten++; k.feed(line)
     }
     override fun readLine(timeoutMs: Long): String? {
         if (simulatedDisconnect) throw java.io.IOException("USB device lost (simulated disconnect)")

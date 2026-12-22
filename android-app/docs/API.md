@@ -104,7 +104,7 @@ Returns the new job object (`state: "queued"`, `lines_total`). 409 if the printe
 ```bash
 curl -X POST -H "$H" $B/api/pause     # -> job object; state "paused" or "pausing"
 curl -X POST -H "$H" $B/api/resume    # -> state "resuming" (reheating) or "printing"
-curl -X POST -H "$H" $B/api/cancel    # -> job object with cancel_requested: true
+curl -X POST -H "$H" $B/api/cancel    # -> job object, state "cancelled" (or "cancelling" during a firmware wait, see MCP batch 5)
 ```
 
 All three return within about 1.5 s with the true state; poll `/api/status` for the final one. 409 if there is no job or it's in the wrong state.
@@ -307,6 +307,20 @@ curl -X POST $B/mcp -H "$H" -H 'Content-Type: application/json' -H 'Accept: appl
 | `mesh_clear` | `confirm` (Marlin) | Marlin: every point to 0 (`M421`, needs `confirm`). Klipper `BED_MESH_CLEAR` (nothing sent when no mesh is loaded) |
 | `mesh_set_point` | `i`, `j`, `z`, `relative` | Marlin `M421` (within ±1 mm). Klipper: `supported: false`, alternative `BED_MESH_CALIBRATE` |
 | `mesh_verify` | `wait_s` | Marlin only: compares the Z steps `M114` reports at the centre with what the stored mesh and home offset predict (within 10 steps = pass); flags a mesh that holds absolute heights. Klipper: `supported: false`, alternative `probe_five_point` |
+
+**Batch 5: print safety, files, monitoring** (`server/mcp/PrintSafetyTools.kt`, same result shapes on Marlin and Klipper):
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `preflight_check` | `file` (optional), `probe` (default: when homed, a probe exists and nothing blocks motion), `wait_s` | Pass or fail with reasons (`pass`, `verdict`, `failures`, `checks` [{check, status pass/fail/warn/skip, detail}]); nothing printed. Checks: connection (klippy ready), no job or operation, safety lock, the file (exists, temperatures within the heater limits, extrusion bounds inside the soft limits, heats before extruding, homes), hotend fan (Klipper `[heater_fan]`), homed, leveling, and the **stale-mesh guard** (skipped when the file builds a fresh mesh): `mesh_heights` fails a mesh whose mean is above 1 mm (absolute heights); `mesh_offsets` fails when the offsets differ from those this mesh was first seen with (Marlin `M206 Z`/`M851 Z`, Klipper the probe `z_offset`; the first check of a mesh records them in `mesh_fingerprints.json`); `probe_drift` probes the mesh centre and fails above 0.15 mm (`drift = (native Z - base) - mesh`, base `-M206 Z` on Marlin, 0 on Klipper); Marlin also `mesh_verify`. Warnings: `offsets_saved` (Marlin: changed since connect, maybe not `M500`ed; Klipper: `save_config_pending`, a session `SET_GCODE_OFFSET`), `pending_z_offset`, low phone battery, macros in the start code |
+| `safe_stop` | `reason`, `lift_mm` (default 10, 0 to 50), `wait_s` | Idempotent. Cancels heat holds, waits for a running firmware command, cancels a job and waits for its end (the cancel lifts `lift_mm` before `M84`), then `M104 S0`, `M140 S0` (Klipper also `TURN_OFF_HEATERS`), `M107`, a lift when no job did one (only when homed and below `lift_mm`), `M84`. Returns `stopped`, `heaters_off`, `lift`, `steppers_off`, `still_hot`, `job` (state before/after, `cancel_info`), `holds_cancelled`. Halted Marlin or klippy not ready: nothing sent (the firmware already cut the heaters). Runs as an operation past `wait_s` (a firmware wait ahead of it) |
+| `job_health` | `job_id`, `sample_s` (0 to 10, default 2) | State, progress, `lines_per_s`, resends, pauses, `stalled` (no ok for 30 s outside a firmware wait), `firmware_wait`, `link` errors from the app log during the job, temperature stability (`max_dev`, `mean_dev` over the last 5 min at target; limits 5 C nozzle, 3 C bed), `last_lines_sent`, `issues`, `verdict`. An earlier `job_id`: its history summary (`live: false`) |
+| `file_info` | `file` | Slicer, flavor, `estimated_time_s`, filament (mm, g, cm3), layer height and count, temperatures (first, max, macro arguments, header), extrusion `bounds`, `start` (homes, leveling commands and summary, waits, `heats_before_extruding`, macros, first commands) |
+| `upload_file` | `name`, `content`, `encoding` (`text` or `base64`), `overwrite` (default true) | Same as `PUT /api/files/<name>` up to about 900 kB; returns `bytes`, `replaced`, `sha256`. Refused for the running job's file |
+| `delete_file` | `name` | Same as `DELETE /api/files/<name>`; refused for the running job's file |
+| `get_temp_history` | `minutes` (default 10, at most 60), `max_points` (default 300) | The `GET /api/temps` log, thinned, with min/max/last per heater |
+
+**Cancel (batch 5 fix):** `cancel` (MCP and `POST /api/cancel`) waits up to about 2.5 s for the stop sequence and answers `state: "cancelled"`; when it cannot yet, `state: "cancelling"` with the raw state in `job_state`. Marlin sends `M410` first (empties the planner, so the head stops at once); Klipper has no planner flush short of `M112`, so about a second of queued moves finish (`motion_stop` says which, `cancel_info.quickstop` what was sent). Inside a firmware wait (`M109`, `M190`, `M400`, `G4`, `G28` ...) `firmware_wait` names it: it cannot be interrupted and the stop follows it. The job object gains `cancelling`, `cancel_info` and, when the first write of a job failed and was retried once, `first_write_retry`.
 
 The mesh itself is rebuilt with `send_gcode` (`G29` on Marlin, `BED_MESH_CALIBRATE` on Klipper): both are slow commands and come back as an operation after `wait_s`. `hold_temperature` now also reports `keepalives` (Klipper: it re-sends `M104`/`M140` with the same values every quarter of `[idle_timeout]`, silently, so a soak longer than the timeout does not get its heaters cut; `resends` still counts only real drops).
 

@@ -147,6 +147,10 @@ class PrinterController(
         @Volatile var resumeRequested = false        // resume asked for while the park is running
         @Volatile var pauses = 0
         val backend = conn?.kind
+        /** Batch 5: how far `safe_stop` asked the cancel to lift the head (0 = no lift), what the cancel did, and a retried first write. */
+        @Volatile var cancelLiftMm = 0.0
+        @Volatile var cancelInfo: JSONObject? = null
+        @Volatile var firstWriteRetry: String? = null
     }
 
     /** What a pause did and saved, for the restore and for /api/status. */
@@ -394,13 +398,37 @@ class PrinterController(
      * in-flight command, e.g. a heat wait, completes) disarms M85 and sends heaters off,
      * fan off, steppers off, and the job becomes "cancelled".
      */
-    fun cancel(): JSONObject {
+    fun cancel(liftMm: Double = 0.0): JSONObject {
         val j = job ?: throw IllegalStateException("no job")
         if (!j.state.active) throw IllegalStateException("job is already ${j.state.wire}")
+        if (liftMm > 0) j.cancelLiftMm = liftMm
         j.cancelRequested = true
         say("job ${j.id} cancel requested" + (j.inFlight?.let { " (takes effect after in-flight '$it' completes)" } ?: ""))
         events.onStateChanged()
-        return jobJson(j)
+        // Batch 5: wait a moment for the worker to run the stop sequence, so the answer says "cancelled" instead of a stale "printing";
+        // not while the worker sits in a firmware wait (it cannot be interrupted, so waiting would only hold the call)
+        val end = SystemClock.elapsedRealtime() + 2500
+        while (j.state.active && SystemClock.elapsedRealtime() < end && !isFirmwareWait(j.inFlight)) Thread.sleep(20)
+        val o = jobJson(j)
+        val wait = j.inFlight?.takeIf { j.state.active && isFirmwareWait(it) }
+        if (j.state.active) o.put("job_state", j.state.wire).put("state", "cancelling")
+        o.put("firmware_wait", if (wait == null) JSONObject.NULL else JSONObject().put("command", wait).put("since_s", (SystemClock.elapsedRealtime() - j.inFlightSince) / 1000)
+            .put("interruptible", false)
+            .put("note", "the printer is inside a firmware wait ('$wait'): ${if (profile?.isKlipper == true) "klippy" else "Marlin"} answers only when it ends, so the stop sequence (heaters off, fan off, motors off) runs after that. " +
+                "Nothing the app sends can end it sooner except an emergency stop (send_gcode M112, confirm on Klipper; the board then needs a reset)"))
+        o.put("motion_stop", if (profile?.isKlipper == true) "klippy has no planner flush short of M112: the moves it already queued (about a second) finish, then nothing more is sent"
+            else "M410 (quickstop) is sent first: it empties the planner, so the head stops at once instead of finishing the buffered moves")
+        return o
+    }
+
+    /** A command the firmware sits in until a condition is met (heat waits, the queue drain, homing, probing): the host cannot interrupt it. */
+    private fun isFirmwareWait(cmd: String?): Boolean = cmd != null && RealPrinterConnection.commandWord(cmd).let { it in setOf("M109", "M190", "M400", "M116", "G4", "G28", "G29", "TEMPERATURE_WAIT") }
+
+    /** Batch 5 (`job_health`): the last [n] lines the current (or last) job sent, with their line numbers in the job. */
+    fun jobRecentLines(n: Int): JSONArray {
+        val j = job ?: return JSONArray()
+        val to = minOf(j.done, j.lines.size); val from = maxOf(0, to - n)
+        return JSONArray((from until to).map { JSONObject().put("n", it + 1).put("line", j.lines[it]) })
     }
 
     /** G28, then M114. Refused while a job is active. */
@@ -603,6 +631,8 @@ class PrinterController(
             .put("pause", j.pause?.json() ?: JSONObject.NULL)
             .put("pause_requested", j.pauseRequested).put("resume_requested", j.resumeRequested)
             .put("pauses", j.pauses)
+            .put("cancelling", j.cancelRequested && j.state.active)
+            .also { o -> j.cancelInfo?.let { o.put("cancel_info", it) }; j.firstWriteRetry?.let { o.put("first_write_retry", it) } }
     }
 
     // ------------------------------------------------------------------ worker
@@ -670,7 +700,15 @@ class PrinterController(
 
     private fun beginJob(j: Job) {
         lineNo = 0; sent.clear()
-        sendAndWait("M110 N0", numbered = false)
+        try { sendAndWait("M110 N0", numbered = false) } catch (e: IOException) {
+            // seen once on the real board: `USB write failed (-1 of 8 bytes)` on the very first write of a job. Retry that one write once, then give up as before.
+            if (e is PrinterHaltedException || e.message?.contains("write failed") != true || conn?.isOpen != true) throw e
+            j.firstWriteRetry = "first write failed (${e.message}); retried once"
+            say("job ${j.id}: first write failed (${e.message}); retrying once")
+            Thread.sleep(300)
+            sendAndWait("M110 N0", numbered = false)
+            j.firstWriteRetry = "first write failed (${e.message}); the retry worked"
+        }
         if (settings.idleShutdownS > 0) {
             sendAndWait("M85 S${settings.idleShutdownS}", numbered = false)
             idleKillArmed = true; idleKillSeconds = settings.idleShutdownS
@@ -843,12 +881,43 @@ class PrinterController(
     }
 
     private fun finishCancel(j: Job) {
-        say("job ${j.id} cancelling at ${j.done}/${j.lines.size}: idle-kill timer off, heaters off, fan off, steppers off")
+        say("job ${j.id} cancelling at ${j.done}/${j.lines.size}: motion stop, idle-kill timer off, heaters off, fan off, ${if (j.cancelLiftMm > 0) "lift, " else ""}steppers off")
+        val info = JSONObject()
+        val klipper = profile?.isKlipper == true
+        // Batch 5: stop motion at once. Marlin's M410 empties the planner (the worker is between lines here, so the board reads it straight away);
+        // klippy has no such command (only M112), so its queued moves run out.
+        if (!klipper && profile?.isMissing("M410") != true) {
+            try { sendAndWait("M410", numbered = false); info.put("quickstop", "M410") } catch (e: SafetyLockException) { info.put("quickstop", "refused by the safety lock") }
+        } else info.put("quickstop", if (klipper) "none: klippy has no planner flush short of M112" else "none: the board does not know M410")
         disarmIdleKill("cancel")
-        for (c in listOf("M104 S0", "M140 S0", "M107", "M84")) {
+        for (c in listOf("M104 S0", "M140 S0", "M107")) {
             try { sendAndWait(c, numbered = false) } catch (e: SafetyLockException) { say("cancel: $c refused by safety lock") }
         }
+        if (j.cancelLiftMm > 0) info.put("lift", cancelLift(j.cancelLiftMm))
+        try { sendAndWait("M84", numbered = false) } catch (e: SafetyLockException) { say("cancel: M84 refused by safety lock") }
+        j.cancelInfo = info
         finish(j, JobState.CANCELLED, null)
+    }
+
+    /** Raise the head by [mm] (clamped to Z max) before the motors go off; only with a known position. Never throws for a refusal. */
+    private fun cancelLift(mm: Double): JSONObject {
+        val o = JSONObject().put("requested_mm", mm)
+        if (!homed) return o.put("lifted", false).put("why", "not homed: the position is unknown")
+        if (conn?.allowsMotion() != true) return o.put("lifted", false).put("why", "real-printer safety lock is ON")
+        return try {
+            sendAndWait("M400", numbered = false)
+            val before = posAt
+            sendAndWait("M114", numbered = false)
+            val q = pos
+            if (q == null || posAt == before) return o.put("lifted", false).put("why", "no M114 position reply")
+            val zMax = (try { machine?.softLimits()?.get("z_max") } catch (_: Exception) { null }) ?: settings.pause.zMaxMm
+            val target = minOf(q[2] + mm, zMax)
+            o.put("from_z", q[2]).put("to_z", target)
+            if (target <= q[2]) return o.put("lifted", false).put("why", "already at Z max")
+            sendAndWait("G90", numbered = false)
+            sendAndWait("G1 Z${fmtN(target)} F600", numbered = false)
+            o.put("lifted", true)
+        } catch (e: SafetyLockException) { o.put("lifted", false).put("why", "refused by the safety lock") }
     }
 
     /**
