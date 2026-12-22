@@ -256,6 +256,13 @@ async def run(env):
     check("b6_reset_board_needs_confirm", r.get("ok") is False and r.get("refused") is True and "confirm" in r.get("error", ""), r)
     e, r = await tool("connection", action="bogus")
     check("b6_connection_bad_action", r.get("ok") is False, r)
+    # integration (batches 5-7): like restore_settings / reboot_board, reset_board refuses while a watcher (hold, wait) runs
+    e, w = await tool("wait_for", seconds=60, wait_s=0)
+    wj = (D(w).get("operation") or {}).get("job_id")
+    e, r = await tool("connection", action="reset_board", confirm=True)
+    check("b6_reset_board_refused_while_a_wait_runs", r.get("ok") is False and r.get("refused") is True and "cancel_operation" in r.get("error", ""), r)
+    if wj:
+        await tool("cancel_operation", job_id=wj)
     boots = det().get("sim_boot_count")
     e, r = await tool("connection", action="reset_board", confirm=True)
     if marlin:
