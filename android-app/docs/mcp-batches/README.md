@@ -51,7 +51,7 @@ and tick what is done in `PROGRESS` below.
 
 ## PROGRESS (tick when done; add date and commit)
 
-Batches 5, 6 and 7 are merged together on branch `klipper-mcp-batches-5-7`. The real-printer checks still to do for batches 3, 5, 6 and 7 (Klipper only; Marlin is never run on hardware) are one ordered checklist: `REAL-PRINTER-TEST-PLAN.md`.
+Batches 5, 6 and 7 are merged together on branch `klipper-mcp-batches-5-7`. Emulator counts on the merged branch: Marlin 429, fake-klipper 408, sim-klipper 173 (the sum of the three batches' new checks on the batch 3 baselines, plus one integration check: `reset_board` refused while a wait runs). The real-printer checks still to do for batches 3, 5, 6 and 7 (Klipper only; Marlin is never run on hardware) are one ordered checklist: `REAL-PRINTER-TEST-PLAN.md`.
 
 | Batch | Status | Date | Commit | Notes |
 |---|---|---|---|---|
