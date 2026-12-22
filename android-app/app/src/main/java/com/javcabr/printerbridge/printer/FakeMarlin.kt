@@ -100,6 +100,9 @@ class FakeMarlin {
     /** What the firmware really adds on top of the mesh M503 lists (FAKE_BED MESH_SHIFT=): an uncorrected mesh, for mesh_verify. */
     @Volatile var meshHiddenShift = 0.0
     @Volatile var probeCount = 0
+    /** Batch 5: M410 quickstops seen, and a one-shot failure of the next `M110` write (the "USB write failed" seen once at the start of a job). */
+    @Volatile var quickstops = 0
+    @Volatile var failNextM110Write = false
     val otherFans = IntArray(4)
     @Volatile var eepromWrites = 0
     private var eeprom: Map<String, Any>? = null
@@ -159,6 +162,7 @@ class FakeMarlin {
         if (kind == "fast_reports") { reportDelayMs = 0L; return }
         if (kind == "tmc_y_low") { tmcYLow = true; return }                // MCP batch 6: M122 reports the Y driver as not answering (all LOW)
         if (kind == "tmc_ok") { tmcYLow = false; return }
+        if (kind == "write_fail_once") { failNextM110Write = true; return }
         when (kind) {
             "mintemp" -> { emit("Error:MINTEMP triggered, system stopped! Heater_ID: 0"); emit("Error:Printer halted. kill() called!") }
             else -> { emit("Error:Thermal Runaway, system stopped! Heater_ID: 0"); emit("Error:Printer halted. kill() called!") }
@@ -405,6 +409,7 @@ class FakeMarlin {
                 emit("End file list"); emit("ok")
             }
             "M906" -> emit("ok")       // TMC currents: accepted (restore_settings re-applies the M503 line); the fake keeps no state for it
+            "M410" -> { quickstops++; emit("ok") }
             "M73", "M117", "M220", "M221", "M205", "M201", "M203", "M400", "M413", "G4", "G21" -> { if (code == "G4") sleep(((param(words, 'P') ?: 0.0) / timeScale).toLong()); emit("ok") }
             "M122" -> {
                 if (!skr) { emit("echo:Unknown command: \"$cmd\""); emit("ok"); return }
@@ -548,6 +553,7 @@ class FakePrinterConnection(private val marlin: FakeMarlin = FakeMarlin.shared) 
     override fun writeLine(line: String) {
         if (simulatedDisconnect) throw java.io.IOException("USB device lost (simulated disconnect)")
         if (!isOpen) throw java.io.IOException("not open")
+        if (marlin.failNextM110Write && line.startsWith("M110")) { marlin.failNextM110Write = false; throw java.io.IOException("USB write failed (-1 of ${line.length + 1} bytes)") }
         marlin.feed(line)
     }
 
@@ -572,7 +578,7 @@ class FakePrinterConnection(private val marlin: FakeMarlin = FakeMarlin.shared) 
         "sim_relative_e" to marlin.relativeE, "sim_homed" to marlin.homed, "sim_hotend_target" to marlin.hotendTarget,
         "sim_bed_target" to marlin.bedTarget, "sim_m206z" to marlin.m206z, "sim_m851z" to marlin.m851z, "sim_steps_e" to marlin.stepsE,
         "sim_leveling_on" to marlin.levelingOn, "sim_steppers_on" to marlin.steppersOn, "sim_eeprom_writes" to marlin.eepromWrites, "sim_accel_print" to marlin.accelPrint,
-        "sim_other_fans" to org.json.JSONArray(marlin.otherFans.toList()), "sim_lin_adv_k" to marlin.linAdvK)
+        "sim_other_fans" to org.json.JSONArray(marlin.otherFans.toList()), "sim_lin_adv_k" to marlin.linAdvK, "sim_quickstops" to marlin.quickstops)
 
     override fun allowsMotion() = true
 }

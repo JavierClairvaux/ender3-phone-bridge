@@ -418,6 +418,10 @@ async def main():
         import e2e_batch7
         await e2e_batch7.run(env)
 
+        # ---- batch 5: print safety, files, monitoring
+        import e2e_batch5
+        await e2e_batch5.run(env)
+
         connect("fake")
     ok = sum(results)
     print(f"{ok}/{len(results)} checks passed")

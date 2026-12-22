@@ -136,6 +136,16 @@ The probe, paper test, offsets, leveling and mesh tools answer in the same shape
 * **Hold keep-alive.** `[idle_timeout]` (default 600 s) runs `TURN_OFF_HEATERS` and `M84` (un-homing the printer) after no motion, and a heater command counts as activity. `hold_temperature` therefore re-sends the same `M104`/`M140` every `idle_timeout / 4` (read live from klippy, at least 1 s) through `HeatMotionTools.applyTargets`, never while a firmware command blocks the link. They are counted as `keepalives`, are silent, and `resends` stays for real drops. "Soak done" says "N keep-alives".
 * **Tests.** `fake-klipper` has `PROBE`, `PROBE_ACCURACY`, `QUERY_PROBE`, `BLTOUCH_DEBUG`, `PROBE_CALIBRATE`/`TESTZ`/`ACCEPT`/`ABORT`, a bed shape with `FAKE_BED TILT= NOISE= FAIL= MS=`, mesh profiles, `SET_IDLE_TIMEOUT` and an idle watcher that really cuts the heaters and un-homes. `sim-klipper` has no probe in its config, so it only checks the unsupported answers and the in-process reads.
 
+## MCP on Klipper (batch 5)
+
+`preflight_check`, `safe_stop`, `job_health`, `file_info`, `upload_file`, `delete_file` and `get_temp_history` answer as on Marlin (`server/mcp/PrintSafetyTools.kt`). The app streams the print to klippy itself, so pause, resume and cancel stay the app's (not klippy's `PAUSE`/`RESUME`/`CANCEL_PRINT` macros). What differs, read from the bundled klippy:
+
+* **No quickstop.** klippy has no `M410`; only `M112` (a shutdown) flushes its queue (`toolhead.py` keeps up to `BUFFER_TIME_HIGH` = 1 s of moves ahead). `cancel` stops sending and those moves finish; `cancel_info.quickstop` and `motion_stop` say so. `TEMPERATURE_WAIT`, `M109`/`M190` and `G4` + `M400` cannot be interrupted either: `firmware_wait` names them.
+* **Lift before the motors go off.** `M84` makes klippy forget the homing, after which no move is accepted, so `safe_stop` has the cancel lift the head before its `M84`; an idle `safe_stop` lifts before its own `M84`. It also sends `TURN_OFF_HEATERS` (`extras/heaters.py`), which covers any `heater_generic`.
+* **Stale mesh.** klippy's mesh holds bed heights (trigger minus z_offset), the same thing `PROBE` prints, so `probe_drift` compares the reading with the mesh directly (base 0). A probe `z_offset` that differs from the one the mesh was first seen with fails `mesh_offsets`; a z_offset queued by `PROBE_CALIBRATE ACCEPT` (pending `bltouch`/`probe` section) is a warning, because it makes the mesh stale after `save_settings`. There is no `mesh_verify` on Klipper. A `SET_GCODE_OFFSET` is only reported (`offsets_saved`), as it is a deliberate session shift.
+* **Bounds.** klippy stops a print with `Move out of range`, so extrusion outside the stepper limits fails the preflight (Marlin clamps: a warning).
+* **Tests.** fake-klipper has `FAKE_BED SHIFT=` (the bed moved since the mesh), `FAKE_PROBE Z_OFFSET=`, `TURN_OFF_HEATERS`, and `/api/sim/error` kind `write_fail_once`. Shared checks: `tools/e2e_batch5.py`; sim-klipper runs the file, history, preflight (no mesh checks there) and idle `safe_stop` checks.
+
 ## MCP on Klipper (batch 6)
 
 The diagnostics tools answer in the same shapes as on Marlin (`server/mcp/DiagnosticsTools.kt`). What is Klipper-specific:

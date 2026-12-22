@@ -1,5 +1,7 @@
 # Batch 5: print safety, files, monitoring
 
+**Status: done (Marlin and Klipper, emulator-tested 2026-12-22; real-printer smoke check still to do). See the PROGRESS row in `README.md` and "MCP on Klipper (batch 5)" in `../KLIPPER.md`.**
+
 **Goal:** start prints safely, watch them, stop them safely. Read `README.md` first. Needs batches 0, 1, 3.
 
 ## Tools

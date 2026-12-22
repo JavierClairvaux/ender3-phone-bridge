@@ -24,6 +24,7 @@ class McpRegistry(ctx: ToolContext) {
             ProbeTools,
             DiagnosticsTools,
             FirmwareTools,
+            PrintSafetyTools,
         )
     }
 }
