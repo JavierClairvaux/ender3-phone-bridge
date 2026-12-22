@@ -157,6 +157,8 @@ class FakeMarlin {
         if (kind == "drop_targets") { synchronized(this) { hotendTarget = 0.0; bedTarget = 0.0 }; return }   // a person set both targets to 0: no fault
         if (kind == "slow_reports") { reportDelayMs = 700L; return }       // temperature reports answer slowly (a degraded link)
         if (kind == "fast_reports") { reportDelayMs = 0L; return }
+        if (kind == "tmc_y_low") { tmcYLow = true; return }                // MCP batch 6: M122 reports the Y driver as not answering (all LOW)
+        if (kind == "tmc_ok") { tmcYLow = false; return }
         when (kind) {
             "mintemp" -> { emit("Error:MINTEMP triggered, system stopped! Heater_ID: 0"); emit("Error:Printer halted. kill() called!") }
             else -> { emit("Error:Thermal Runaway, system stopped! Heater_ID: 0"); emit("Error:Printer halted. kill() called!") }
@@ -393,8 +395,82 @@ class FakeMarlin {
                 l.forEach(::emit); emit("ok")
             }
             "M73", "M117", "M220", "M221", "M205", "M201", "M203", "M400", "M413", "G4", "G21" -> { if (code == "G4") sleep(((param(words, 'P') ?: 0.0) / timeScale).toLong()); emit("ok") }
+            "M122" -> {
+                if (!skr) { emit("echo:Unknown command: \"$cmd\""); emit("ok"); return }
+                m122().forEach { emit(it) }; emit("ok")
+            }
             else -> { emit("echo:Unknown command: \"$cmd\""); emit("ok") }
         }
+    }
+
+    /** MCP batch 6: FakeMarlin's next M122 says the Y driver does not answer (see [triggerError] "tmc_y_low"). */
+    @Volatile var tmcYLow = false
+
+    /**
+     * M122 of Marlin 2.0.9.x with TMC2209 on UART and TMC_DEBUG, laid out as Marlin's tmc_report_all() prints it (feature/tmc_util.cpp: a label,
+     * then "\t" + value per axis, labels such as "Enabled\t" carry their own tab; DRVSTATUS flags print "*" or nothing) and followed by
+     * test_tmc_connection() ("Testing X connection... OK", or "Error: All LOW" / "Error: All HIGH").
+     */
+    private fun m122(): List<String> {
+        val on = if (steppersOn) "true" else "false"
+        val yBad = tmcYLow
+        fun row(label: String, vararg v: String) = label + v.joinToString("") { "\t$it" }
+        return listOf(
+            row("", "X", "Y", "Z", "E"),
+            row("Address\t", "0", "2", "1", "3"),
+            row("Enabled\t", on, on, on, on),
+            row("Set current", "580", "580", "580", "650"),
+            row("RMS current", "572", if (yBad) "0" else "572", "572", "636"),
+            row("MAX current", "807", if (yBad) "0" else "807", "807", "897"),
+            row("Run current", "17/31", "17/31", "17/31", "19/31"),
+            row("Hold current", "8/31", "8/31", "8/31", "9/31"),
+            row("CS actual", "8/31", if (yBad) "0/31" else "8/31", "8/31", "9/31"),
+            row("PWM scale"),
+            row("vsense\t", "1=.18", "1=.18", "1=.18", "1=.18"),
+            row("stealthChop", "true", "true", "true", "false"),
+            row("msteps\t", "16", "16", "16", "16"),
+            row("interp\t", "true", "true", "true", "true"),
+            row("tstep\t", "max", "max", "max", "max"),
+            row("PWM thresh."),
+            row("[mm/s]\t"),
+            row("OT prewarn", "false", "false", "false", "false"),
+            row("pwm scale sum", "11", "11", "11", "21"),
+            row("pwm scale auto", "0", "0", "0", "0"),
+            row("pwm offset auto", "36", "36", "36", "36"),
+            row("pwm grad auto", "14", "14", "14", "14"),
+            row("off time", "3", "3", "3", "3"),
+            row("blank time", "24", "24", "24", "24"),
+            row("hysteresis"),
+            row(" -end\t", "-1", "-1", "-1", "-1"),
+            row(" -start\t", "1", "1", "1", "1"),
+            row("Stallguard thrs", "0", "0", "0", "0"),
+            row("uStep count", "8", "8", "8", "8"),
+            row("DRVSTATUS", "X", "Y", "Z", "E"),
+            row("sg_result", "0", "0", "0", "0"),
+            row("stst\t", "*", "*", "*", "*"),
+            row("olb\t", "", "", "", ""),
+            row("ola\t", "", "", "", ""),
+            row("s2gb\t", "", "", "", ""),
+            row("s2ga\t", "", "", "", ""),
+            row("otpw\t", "", "", "", ""),
+            row("ot\t", "", "", "", ""),
+            row("157C\t", "", "", "", ""),
+            row("150C\t", "", "", "", ""),
+            row("143C\t", "", "", "", ""),
+            row("120C\t", "", "", "", ""),
+            row("s2vsa\t", "", "", "", ""),
+            row("s2vsb\t", "", "", "", ""),
+            "Driver registers:",
+            "\tX\t0xC0:0C:00:00",
+            "\tY\t" + if (yBad) "0x00:00:00:00\t Bad response!" else "0xC0:0C:00:00",
+            "\tZ\t0xC0:0C:00:00",
+            "\tE\t0xC0:0E:00:00",
+            "",
+            "Testing X connection... OK",
+            "Testing Y connection... " + if (yBad) "Error: All LOW" else "OK",
+            "Testing Z connection... OK",
+            "Testing E connection... OK",
+        )
     }
 
     /** The bed's height deviation (mm) at a probe bed XY: the stored-mesh shape plus the real tilt. */

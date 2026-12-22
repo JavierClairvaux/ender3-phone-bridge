@@ -136,6 +136,17 @@ The probe, paper test, offsets, leveling and mesh tools answer in the same shape
 * **Hold keep-alive.** `[idle_timeout]` (default 600 s) runs `TURN_OFF_HEATERS` and `M84` (un-homing the printer) after no motion, and a heater command counts as activity. `hold_temperature` therefore re-sends the same `M104`/`M140` every `idle_timeout / 4` (read live from klippy, at least 1 s) through `HeatMotionTools.applyTargets`, never while a firmware command blocks the link. They are counted as `keepalives`, are silent, and `resends` stays for real drops. "Soak done" says "N keep-alives".
 * **Tests.** `fake-klipper` has `PROBE`, `PROBE_ACCURACY`, `QUERY_PROBE`, `BLTOUCH_DEBUG`, `PROBE_CALIBRATE`/`TESTZ`/`ACCEPT`/`ABORT`, a bed shape with `FAKE_BED TILT= NOISE= FAIL= MS=`, mesh profiles, `SET_IDLE_TIMEOUT` and an idle watcher that really cuts the heaters and un-homes. `sim-klipper` has no probe in its config, so it only checks the unsupported answers and the in-process reads.
 
+## MCP on Klipper (batch 6)
+
+The diagnostics tools answer in the same shapes as on Marlin (`server/mcp/DiagnosticsTools.kt`). What is Klipper-specific:
+
+* **`driver_status`** reads klippy's `[tmcXXXX]` objects in-process (`klipper_link.drivers_json`, on the reactor thread like the other reads), using only what klippy `e6c3e65` has: the object's `get_status()` (run and hold current, `drv_status`, `temperature`), its `FieldHelper` for the configured mode (`en_pwm_mode`, or `en_spreadcycle` on the TMC2208/2209) and microsteps (`mres`), and `mcu_tmc.get_register("DRV_STATUS")` (what `DUMP_TMC` uses) as the connection test; a UART that does not answer gives klippy's own `Unable to read tmc uart '<stepper>' register DRV_STATUS`. klippy runs its own DRV_STATUS check every second only while a stepper is enabled (`drv_status` is null otherwise), and shuts down on an error flag it sees; `enabled` reports that check. No live read while klippy is not ready. It works during a print (no G-code involved). No TMC sections in printer.cfg: `supported: false`.
+* **`connection reset_board`** is `FIRMWARE_RESTART` (with `confirm`) and the same reconnect as `send_gcode FIRMWARE_RESTART`. On the real board `FIRMWARE_RESTART` re-enumerates USB (item 3 below), so the reconnect may need the USB dialog; the tool says so when it does not come back.
+* **`extrude_test`** needs no homing: klippy checks homing only for a move that changes X, Y or Z (`Move.is_kinematic_move`), and the fake-klipper backend now does the same. It heats through `set_temperature`, so the `[heater_fan]` refusal and the `max_temp` minus 10 C limit apply. klippy refuses an extrusion below `min_extrude_temp` (default 170 C); the tool refuses below 170 C before sending anything.
+* **`fan_test`** spins the `[fan]` part fan only (klippy's `M106` has no index); `[heater_fan]` and `[controller_fan]` are listed with their rule and the speed klippy reports.
+* **`get_log source=klippy`** returns the tail of klippy's own log file (redacted, no timestamps).
+* **Tests.** fake-klipper reports four TMC2209 like `drivers_json` (`FAKE_TMC STEPPER=<stepper> STATE=error|ot|ok`) and counts extruded millimetres (`sim_extruded_mm`); sim-klipper has no TMC sections and never heats, so it checks the unsupported driver answer, the fan and axis tests, the refusals and a real `FIRMWARE_RESTART` reset. Shared checks: `tools/e2e_batch6.py`.
+
 ## Not done / next
 
 1. Run on a real Klipper board (flash Klipper, `SW_USB`/power rules as for Marlin), first with heaters off.

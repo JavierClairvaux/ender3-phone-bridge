@@ -73,9 +73,11 @@ class ApiServer(private val context: Context, bindHost: String, port: Int, priva
 
     override fun serve(s: IHTTPSession): Response {
         bodyRead.set(false)
+        val t0 = android.os.SystemClock.elapsedRealtime()
         try {
             val r = serveRequest(s)
             if (!drainUnreadBody(s)) r.addHeader("Connection", "close")   // body too large to skip: don't reuse the connection
+            com.javcabr.printerbridge.service.DiagLog.request(s.method.name, s.uri, r.status?.requestStatus ?: 0, android.os.SystemClock.elapsedRealtime() - t0)   // MCP batch 6: service_health, get_log
             return r
         } finally { bodyRead.remove() }
     }
@@ -115,6 +117,7 @@ class ApiServer(private val context: Context, bindHost: String, port: Int, priva
             // org.json syntax errors quote the whole input, which may contain a secret: never echo it.
             val msg = if (e is org.json.JSONException && (e.message ?: "").contains(" at character ")) "malformed JSON body"
                       else redact(e.message ?: e.toString())
+            com.javcabr.printerbridge.service.DiagLog.record(if (code >= 500) "E" else "W", "http", "$code ${s.method} $path: $msg")   // MCP batch 6: get_log (redacted)
             json(code, JSONObject().put("error", msg).put("type", e.javaClass.simpleName))
         }
     }

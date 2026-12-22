@@ -102,6 +102,31 @@ class FakeKlipper {
     }
 
     /** What `klipper_link.profile_json` returns for the real thing. */
+    /** MCP batch 6: E moved by G1 (as relative, the way extrude_test sends it after M83). */
+    @Volatile var extrudedMm = 0.0
+    /** MCP batch 6: FAKE_TMC STEPPER=stepper_y STATE=error|ok|ot makes that driver fail its live read or report overtemperature. */
+    val tmcFault = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** The same shape as klipper_link.drivers_json: four TMC2209 on UART (the SKR Mini E3 V3), checks running only while the motors are on. */
+    fun driversJson(): JSONObject {
+        val arr = org.json.JSONArray()
+        for ((stepper, cur) in listOf("stepper_x" to 0.58, "stepper_y" to 0.58, "stepper_z" to 0.58, "extruder" to 0.65)) {
+            val fault = tmcFault[stepper] ?: "ok"
+            val d = JSONObject().put("name", "tmc2209 $stepper").put("chip", "tmc2209").put("stepper", stepper)
+                .put("run_current", cur).put("hold_current", cur).put("temperature", JSONObject.NULL)
+                .put("checks_running", steppersOn).put("drv_status", if (steppersOn) JSONObject().put("cs_actual", 18).also { if (fault == "ot") it.put("ot", 1) } else JSONObject.NULL)
+                .put("mode", if (stepper == "extruder") "spreadcycle" else "stealthchop").put("microsteps", 16)
+                .put("stealthchop_threshold", if (stepper == "extruder") JSONObject.NULL else 999999.0).put("sense_resistor", 0.11).put("interface", "uart")
+            if (state != "ready") d.put("connection", "unknown").put("connection_note", "klippy is not ready ($state): no live read")
+            else if (fault == "error") d.put("connection", "error").put("connection_note", "Unable to read tmc uart '$stepper' register DRV_STATUS")
+            else d.put("connection", "ok").put("register", JSONObject().put("name", "DRV_STATUS").put("value", if (fault == "ot") "0xc0120002" else "0xc0120000"))
+                .put("live_flags", JSONObject().put("cs_actual", 18).put("stealth", 1).also { if (fault == "ot") it.put("ot", 1) })
+            d.put("errors", org.json.JSONArray().also { if (fault == "ot") it.put("ot") }).put("warnings", org.json.JSONArray())
+            arr.put(d)
+        }
+        return JSONObject().put("state", state).put("state_message", stateMessage).put("drivers", arr).put("errors", org.json.JSONArray()).put("at", System.currentTimeMillis())
+    }
+
     fun profileJson(): JSONObject = JSONObject()
         .put("state", state).put("state_message", stateMessage)
         .put("version", VERSION).put("config_file", "/fake/printer.cfg")
@@ -237,7 +262,9 @@ class FakeKlipper {
             "HELP" -> emit("// Available extended commands:")
             "G28" -> { sleep(); touch(); x = 154.0; y = 115.0; z = 10.0; if (words.size == 1) { x = 0.0; y = 0.0 }; homed = true; steppersOn = true }
             "G0", "G1" -> {
-                if (!homed) { emit("!! Must home axis first: ${fmt(x)} ${fmt(y)} ${fmt(z)} [${fmt(e)}]"); emit("ok"); return }
+                // klippy checks homing only for a move that changes X, Y or Z (toolhead Move.is_kinematic_move): an E-only move is allowed unhomed
+                if (!homed && (p('X') != null || p('Y') != null || p('Z') != null)) { emit("!! Must home axis first: ${fmt(x)} ${fmt(y)} ${fmt(z)} [${fmt(e)}]"); emit("ok"); return }
+                p('E')?.let { extrudedMm += it; e += it }
                 val nx = p('X')?.let { if (absolute) it else x + it } ?: x
                 val ny = p('Y')?.let { if (absolute) it else y + it } ?: y
                 val nz = p('Z')?.let { if (absolute) it else z + it } ?: z
@@ -323,6 +350,7 @@ class FakeKlipper {
             "SET_PRESSURE_ADVANCE" -> { kv("ADVANCE")?.toDoubleOrNull()?.let { pressureAdvance = it } }
             "SET_EXTRUDER_ROTATION_DISTANCE" -> { kv("DISTANCE")?.toDoubleOrNull()?.let { eRotation = it } }
             "QUERY_ENDSTOPS", "M119" -> { val r = endstopsJson(); emit(r.getString("raw")) }
+            "FAKE_TMC" -> { val st = kv("STEPPER") ?: "stepper_x"; val v = kv("STATE") ?: "ok"; if (v == "ok") tmcFault.remove(st) else tmcFault[st] = v }
             "FAKE_PENDING" -> savePending = true
             "FAKE_PROBE" -> probeState = kv("STATE") ?: "open"
             "FAKE_PENDING_MESH" -> unsavedProfiles.add(kv("PROFILE") ?: "default")
@@ -446,11 +474,12 @@ class FakeKlipperConnection(private val k: FakeKlipper = FakeKlipper.shared) : P
     override fun klipperProfile(): JSONObject = k.profileJson()
     override fun klipperStatus(): JSONObject = k.statusJson()
     override fun klipperEndstops(): JSONObject = k.endstopsJson()
+    override fun klipperDrivers(): JSONObject = k.driversJson()
     override fun klipperMesh(points: List<Pair<Double, Double>>): JSONObject = k.meshJson(points)
     override fun info(): Map<String, Any?> = mapOf("backend" to kind, "open" to isOpen, "sim_state" to k.state, "sim_homed" to k.homed,
         "sim_x" to k.x, "sim_y" to k.y, "sim_z" to k.z, "sim_fan" to k.fan, "sim_steppers_on" to k.steppersOn, "sim_origin_z" to k.originZ,
         "sim_max_accel" to k.maxAccel, "sim_max_velocity" to k.maxVelocity, "sim_pressure_advance" to k.pressureAdvance, "sim_e_rotation" to k.eRotation,
         "sim_save_pending" to k.savePending, "sim_save_config_count" to k.saveConfigCount, "sim_hotend_target" to k.hotendTarget, "sim_bed_target" to k.bedTarget,
-        "sim_lines_processed" to k.linesProcessed, "sim_idle_fired" to k.idleFired, "sim_idle_timeout" to k.idleTimeoutS, "sim_probe_count" to k.probeCount,
+        "sim_lines_processed" to k.linesProcessed, "sim_extruded_mm" to k.extrudedMm, "sim_idle_fired" to k.idleFired, "sim_idle_timeout" to k.idleTimeoutS, "sim_probe_count" to k.probeCount,
         "sim_mesh_profile" to k.meshProfile, "sim_manual_probe" to k.manualActive)
 }

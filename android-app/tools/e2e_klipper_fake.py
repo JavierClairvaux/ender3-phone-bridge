@@ -409,6 +409,11 @@ async def main():
         import e2e_batch3
         await e2e_batch3.run(env)
 
+        # ---- batch 6: diagnostics and operations (fan/extrude/axis tests, drivers, logs, health, connection, config, TLS)
+        import e2e_batch6
+        env.token = args.token
+        await e2e_batch6.run(env)
+
         connect("fake")
     ok = sum(results)
     print(f"{ok}/{len(results)} checks passed")
