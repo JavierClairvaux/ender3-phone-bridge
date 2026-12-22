@@ -210,7 +210,7 @@ object PrintSafetyTools : ToolGroup {
             val l = log.getString(i)
             val ts = l.substringBefore(' ').toLongOrNull() ?: continue
             if (ts < queuedAt) continue
-            if (LINK_ERRORS.any { l.contains(it, true) }) { linkLines.put(l); if (l.contains("resending line")) resendLines++; if (l.contains("poking")) pokes++ }
+            if (LINK_ERRORS.any { l.contains(it, true) }) { linkLines.put(com.javcabr.printerbridge.service.DiagLog.redact(l)); if (l.contains("resending line")) resendLines++; if (l.contains("poking")) pokes++ }
         }
         if (j.optInt("resends") > 0) issues.add("${j.optInt("resends")} resends (line noise on the link)")
         if (pokes > 0) issues.add("$pokes M105 pokes (the printer went quiet)")
