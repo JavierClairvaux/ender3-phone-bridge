@@ -51,6 +51,8 @@ and tick what is done in `PROGRESS` below.
 
 ## PROGRESS (tick when done; add date and commit)
 
+Batches 5, 6 and 7 are merged together on branch `klipper-mcp-batches-5-7`. The real-printer checks still to do for batches 3, 5, 6 and 7 (Klipper only; Marlin is never run on hardware) are one ordered checklist: `REAL-PRINTER-TEST-PLAN.md`.
+
 | Batch | Status | Date | Commit | Notes |
 |---|---|---|---|---|
 | 0 | done | 2026-10-30 | 22477ea | Branch `mcp-batch-0`, not merged. Fake-backend e2e 83/83; real SKR checked over MCP (board_info, send_gcode batch + wait_for_moves, learning of missing commands, newline rejection). Not run on the real printer: `send_gcode G28` refused during a print. Also fixed: unread body on 401/403/404 poisoned kept-alive connections. |
